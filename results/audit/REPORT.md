@@ -1,0 +1,48 @@
+# Nibble fork audit
+
+The target is Inkling 2 Mini GSQ-RCO IQ3_XXS on `gfx1200`, with a fully GPU-resident language model, the F16 vision projector on the CPU, and direct sampled decode with thinking enabled. The qualified serving setup uses 262,144 context, one slot, ubatch 512, dense attention, Q4_1 global KV, and Q8_0 sliding-window KV. The fork audit puts prompt and image fidelity alongside headroom and throughput.
+
+## Source inventory
+
+The comparison base is upstream Nib `1b74907`, the second parent of Nibble merge `e70fb43`. Nib v0.4.1 `67290a3` is the earlier benchmark baseline. The sparse Q4 metadata repair and its new kernel suite came from upstream between those revisions. Nibble introduced mixed KV and embedded text rendering in `e499c16`. This audit also covers CPU vision, embedded image support, and the follow-up fixes. Links to raw runs refer to local validation artifacts.
+
+| Fork change | Files and review |
+|---|---|
+| Global and SWA KV formats | `main.cpp` resolves each side before VRAM estimation. `engine.hpp` stores both formats. `engine.cpp` uses the same byte layout for estimates, allocation, global slot offsets and SWA checkpoints. Global slot offsets preserve the backing allocation's head stride. Attention and cache writers consume the layer's existing `KVCacheSlot` descriptor. The fork adds zero GPU kernel changes relative to `1b74907` and reuses Nib's Hadamard rotation. |
+| Legacy CLI and server visibility | `--kv-type` still sets both sides unless a specific override is present. Unset formats retain the mode and VRAM policy defaults; `ppl`, `oracle` and `selftest` retain the explicit-only policy. `/health` retains the uniform `kv_type` string and adds both formats; mixed layouts report `kv_type=mixed`. The Web UI shows both formats for a mixed layout and one label for a uniform layout. |
+| Embedded template | `chat_template.cpp/.hpp` normalize developer roles, reasoning, tool arguments and image content. The Jinja evaluator compiles once per server and renders per request. Control markers come from the template; literal user and tool data go through ordinary BPE. The server shares its request scheduler and output parser between both renderers. Embedded image blocks replace each marked row with its corresponding image payload and retain the surrounding control tokens. |
+| CPU vision | `CMakeLists.txt`, `main.cpp` and `vision_encoder.cpp/.hpp` provide the opt-in backend, load and validate the Inkling projector, run its tower on the host, and upload FP32 rows to one reusable GPU buffer. The VRAM estimate includes the upload buffer. CPU vision options validate before model loading. The `vision` CLI remains a greedy diagnostic; `serve` supplies sampled thinking. |
+| Image chat and telemetry | `server.cpp` shares URI decoding, byte hashing, image scheduling, prefix matching and embedding prefill across both renderers. CPU requests now read the PNG/JPEG/etc. or WebP header to count exact rows before queuing. Valid small images fit smaller contexts, overflow uses the true row count, and a malformed header returns HTTP 400 before scheduled prefill. The CPU encode's actual row count must agree. Health reports the backend and vision VRAM, and the UI identifies CPU or GPU vision. |
+| Imported source | `third_party/llama-jinja` pins llama.cpp `115deee8`. Of 20 source files, two have functional edits (remove the ggml assertion dependency and preserve `tojson` output as input text) and one has a trailing blank-line difference. All 20 PolyStrata source files under `third_party/polystrata-vision` are byte-identical to `36e654b1`. Both imports include license notices; PolyStrata's image preprocessor also includes llama.cpp and Pillow notices. |
+| Documentation and local evidence | The README documents the fork options separately from upstream performance claims. `PLAN.md`, `VISION-PLAN.md`, local handoffs, validators, and result files record the work. Generated logs, captures, binary dumps, Python caches, and local client configuration are separate from the source deliverables. The repository ignores the generated run directories and client configuration. |
+
+## Fidelity evidence
+
+**Mixed KV.** Fixed token runs at five depths through 2,049 positions found byte-identical logits between legacy and split flags for equivalent uniform formats, and between those candidate runs and upstream for uniform Q8_0 and Q4_1. Mixed matched full Q8_0's top token at all five depths, with mean KL of 0.074 nats and a peak of 0.239. Full Q4_1 matched mixed at four depths and had a 4.642-nat gap at depth 64. The 2,040-token PPL check and one 256,847-token retrieval case support the chosen profile on those workloads. Fidelity under broad sampled generation or additional near-limit tasks remains unmeasured. [Mixed KV measurements](../REPORT.md)
+
+**Embedded rendering.** The host probe passed all 13 fixtures against Jinja2 for text, token IDs, and repeatability. The probe also confirmed literal marker handling, image order and bytes, tool-result association, and stable prefixes across added turns. The native and embedded renderers differ on tool JSON formatting and zero-effort text priming. The embedded path follows the GGUF. Earlier Pi and image HTTP runs completed tool calls with matching result IDs, tool names, and prior reasoning. [Fixture output](template-probe.log) · [Live tool replay](../vision/runs/embedded/http-tool-image-roundtrip.log)
+
+**CPU vision.** The three prior F16 projector fixtures matched PolyStrata bit-for-bit. The same fixtures had mean row cosine of at least 0.9999977 against llama.cpp. The earlier sampled embedded run verified OCR and a tool loop with an image in history. Its deterministic sampled cache replay reused 1,153 tokens and matched the fresh branch without re-encoding the warm image. The model identified the first image when the order was swapped. One second-image answer probe remained inconclusive on both CPU and the existing GPU projector. Broad visual task accuracy remains unmeasured. [Vision measurements](../vision/REPORT.md)
+
+## Focused checks after polish
+
+Both gfx1200 Release binaries built with CPU vision enabled and disabled. The disabled build rejected `--vision-backend cpu` before loading any model. The host template probe passed all 13 cases against the pinned GGUF metadata. The polish pass did not repeat the historical long-context benchmark or change either projector's math.
+
+**Sampled OCR and exact image admission.** One loopback request with `reasoning_effort=high`, seed 42, temperature 1 and top-k 64 returned reasoning, the exact title `INKLING-2-MINI VISION TEST CARD`, and `Beta: 42`. It used 367 prompt tokens including 338 CPU image rows, and 109 generated tokens. The server allocated the full 262,144 context and used a 1,024-token request limit to exercise admission. A three-image request including a lossless WebP reported its exact 1,049-token size and returned HTTP 400 before encoding. A malformed URI and invalid image header also returned 400. The log showed a single image encode. Health after the request reported 2.697 GiB device free, about 2.97 MiB for image embeddings, and 0 MiB GPU vision workspace. [Check script](check-vision.py) · [Sampled OCR response](sampled-vision/sampled-ocr.json) · [Server log](sampled-vision/server.log)
+
+**Four-slot replay.** The older mixed-KV comparison was greedy. Its red-prompt output diverged after roughly the first sentence. The same red prompt diverged on the rerun even when it landed in a different slot. The blue prompt matched its isolated replay each time.
+
+| Greedy control at 32,768 allocated context, 4 slots | Red prompt | Blue prompt |
+|---|---|---|
+| Upstream `67290a3`, Q8_0 / Q8_0 | Match | Match |
+| Upstream `67290a3`, Q4_1 / Q4_1 | Match | Match |
+| Current Nibble, Q4_1 / Q4_1 | Match | Match |
+| Current Nibble, Q4_1 / Q8_0 | Diverged after 53 shared output characters | Match |
+
+The mixed result exposes a reproducible fidelity gap between concurrent and isolated execution on this fixture. The code uses separate solo and batched decode paths. Both paths take the per-layer cache descriptor, and the batched writer resolves its own row's slot. The runs establish output drift. The cause and the earliest differing logit remain unresolved. This result applies to the four-slot diagnostic. Single-lane warm/fresh replay is covered independently by the text and image checks above. [Mixed rerun](nibble-mixed-concurrent-retry/) · [Uniform Nibble control](nibble-uniform-q4-concurrent/) · [Upstream Q4 control](upstream-q4-concurrent/) · [Upstream Q8 control](upstream-q8-concurrent/)
+
+## Serving cost and remaining scope
+
+The original 262,144-token one-slot run measured 2.692 GiB minimum free VRAM with split KV, versus 0.943 GiB with uniform Q8_0. The sampled dense runs measured 51.44 versus 49.85 tok/s at 32K and 43.89 versus 39.18 tok/s at 128K. Earlier CPU vision runs retained about 2.69 GiB with the 1,024-row GPU upload buffer. F16 CPU encode time with eight threads was about 0.75 seconds for 338 rows and 3.04 seconds for 1,024 rows. Those timings apply to the measured fixtures and Power Saver setup. The CPU encoder runs serially in the scheduler and can delay other live jobs during a cold encode. [Text measurements](../REPORT.md) · [CPU vision measurements](../vision/REPORT.md)
+
+The current qualification covers one lane on gfx1200 and direct decode. Mixed KV with speculative decoding, additional GPU architectures, other projector precisions, and KDE desktop headroom need separate evidence. Upstream's sparse-Q4 selector kernel tests passed on the merged tree. The serving rewind comparison used sparse Q8 metadata. The primary profile uses dense global attention.

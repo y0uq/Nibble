@@ -222,6 +222,36 @@ target_compile_options(nib PRIVATE -O3 -march=native -Wall -Wextra -Wno-unused-p
 target_link_directories(nib PRIVATE "${ROCM_PATH}/lib")
 target_link_libraries(nib PRIVATE nib_chat_template amdhip64 pthread dl)
 
+option(NIB_CPU_VISION "Build the CPU Inkling vision encoder" OFF)
+if(NIB_CPU_VISION)
+    set(VIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/polystrata-vision")
+    add_library(nib_cpu_vision STATIC
+        ${VIT_DIR}/gguf_lite.cpp
+        ${VIT_DIR}/image_prep.cpp
+        ${VIT_DIR}/vit_geometry.cpp
+        ${VIT_DIR}/vit_cpu.cpp
+        ${VIT_DIR}/cpu_ops.cpp
+        ${VIT_DIR}/cpu_kernels_scalar.cpp
+        ${VIT_DIR}/cpu_kernels_sse41.cpp
+        ${VIT_DIR}/cpu_kernels_avx.cpp
+        ${VIT_DIR}/cpu_kernels_avx2.cpp
+        ${VIT_DIR}/cpu_kernels_avx512.cpp
+        ${VIT_DIR}/cpu_kernels_neon.cpp
+    )
+    target_include_directories(nib_cpu_vision PUBLIC "${VIT_DIR}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+    target_compile_options(nib_cpu_vision PRIVATE -O3)
+    # Match PolyStrata's per-file flags. Its runtime dispatcher selects the ISA tier.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        set_source_files_properties("${VIT_DIR}/cpu_kernels_sse41.cpp" PROPERTIES COMPILE_OPTIONS "-msse4.1")
+        set_source_files_properties("${VIT_DIR}/cpu_kernels_avx.cpp" PROPERTIES COMPILE_OPTIONS "-mavx")
+        set_source_files_properties("${VIT_DIR}/cpu_kernels_avx2.cpp" PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+        set_source_files_properties("${VIT_DIR}/cpu_kernels_avx512.cpp" PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl")
+    endif()
+    target_compile_definitions(nib PRIVATE NIB_CPU_VISION)
+    target_link_libraries(nib PRIVATE nib_cpu_vision)
+endif()
+
 set_target_properties(nib PROPERTIES
     BUILD_RPATH "${ROCM_PATH}/lib"
     INSTALL_RPATH "${ROCM_PATH}/lib"

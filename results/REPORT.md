@@ -35,10 +35,10 @@ Fixed token IDs at depths 64, 512, 1024, 1536, and 2049 were compared using raw 
 
 Dense rewind at context 16,384 and sparse rewind with 112 pages both hit the prompt-end checkpoint, restored all 2,568 or 12,340 cached prefix tokens respectively, and produced the same reply as a fresh branch. An unrelated request had no cache hit. Evidence is in `runs/mixed-rewind-final/` and `runs/mixed-sparse-rewind-final/`.
 
-Four-slot concurrent generation used slots 0 and 2 for the two requests, and both returned the full 96 tokens. Follow-up isolated requests had no cache hit. One concurrent answer differed from its isolated replay while the other matched. Requests use temperature 1, so this replay comparison is nondeterministic and does not establish slot contamination. Evidence is in `runs/mixed-concurrent-final/`.
+Four-slot concurrent generation used slots 0 and 2 for the two requests, and both returned the full 96 tokens. Follow-up isolated requests had no cache hit. The captured requests used temperature 0. The red-prompt answer diverged during greedy decode and the blue-prompt answer matched. The [fork audit](audit/REPORT.md) tracks the matched controls and the remaining multi-slot fidelity question. Original evidence is in `runs/mixed-concurrent-final/`.
 
 Pi completed live streamed tool round trips using both the embedded GGUF template and the native renderer. Each read `fixture.txt` and returned `COBALT-WREN-94731`. The embedded capture contains tool call ID `call_chatcmpl-nib-6_0` and name `read`. Pi’s follow-up request replays that same ID and name, includes the matching tool result, and includes prior assistant reasoning. Capture bodies and responses are in `runs/pi-embedded/capture-*-{request.json,response.txt}`. Nib logged 812 prefix tokens reused on the embedded follow-up. Final client outputs are `runs/pi-embedded/pi-output-captured.txt` and `pi-output-native.txt`.
 
 ## Validation limits
 
-The generic `nib_kernel_test` executable includes a synthetic vision suite and was not rerun during candidate validation. The prior baseline test run is documented in the local `BASELINE.md`. No projector or image workload was performed during candidate validation.
+The initial mixed KV and text template validation used the pre-merge implementation. The later [CPU vision report](vision/REPORT.md) records the merged tree's 13-suite kernel run, full-context image and text checks, and the embedded image/tool round trip.

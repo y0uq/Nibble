@@ -36,6 +36,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -322,7 +323,7 @@ static std::string json_serialize(const JsonVal & v) {
 // ============================================================================
 // Base64 Decoder (for data:image/...;base64,... URLs)
 // ============================================================================
-static std::vector<uint8_t> decode_base64(const std::string & input) {
+static std::vector<uint8_t> decode_base64(std::string_view input) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -343,7 +344,8 @@ static std::vector<uint8_t> decode_base64(const std::string & input) {
     };
     std::vector<uint8_t> out;
     out.reserve(input.size() * 3 / 4);
-    int val = 0, valb = -8;
+    uint32_t val = 0;
+    int valb = -8;
     for (unsigned char c : input) {
         if (c == '=') break;
         int d = T[c];
@@ -1042,7 +1044,7 @@ struct PromptSegment {
     std::vector<int32_t> toks;   // text: pre-tokenized ids (HTTP thread)
     uint64_t hash1 = 0;          // image: 128-bit content hash of image_bytes
     uint64_t hash2 = 0;
-    int n_tokens = 0;            // image: ViT token count (set once encoded)
+    int n_tokens = 0;            // image: projected row count, 0 until known
 };
 
 // Two independent 64-bit mixes over the image bytes -> 128-bit content identity.
@@ -1056,6 +1058,26 @@ static void image_content_hash(const std::vector<uint8_t> & b, uint64_t & h1, ui
     }
     h1 = a;
     h2 = x * 0xc4ceb9fe1a85ec53ULL;
+}
+
+static bool decode_chat_image(const std::string & url, PromptSegment & image, std::string & err) {
+    constexpr std::string_view prefix = "data:image/";
+    constexpr std::string_view suffix = ";base64";
+    const std::string_view uri = url;
+    const size_t comma = uri.find(',');
+    if (comma == std::string_view::npos || comma <= prefix.size() + suffix.size() ||
+        uri.substr(0, prefix.size()) != prefix || uri.substr(comma - suffix.size(), suffix.size()) != suffix) {
+        err = "image_url must be a base64 data URI (data:image/...;base64,...)";
+        return false;
+    }
+    image.image_bytes = decode_base64(uri.substr(comma + 1));
+    if (image.image_bytes.empty()) {
+        err = "Invalid base64 image payload";
+        return false;
+    }
+    image.is_image = true;
+    image_content_hash(image.image_bytes, image.hash1, image.hash2);
+    return true;
 }
 
 static std::string format_effort_str(const JsonVal * v) {
@@ -1275,22 +1297,10 @@ static bool build_inkling_chat_segments(
                     if (iu && iu->is_obj()) url = iu->get_str("url");
                     else if (iu && iu->is_str()) url = iu->str;
                     else url = part.get_str("url");
-                    size_t comma = url.find("base64,");
-                    if (comma == std::string::npos) {
-                        err = "image_url must be a base64 data URI (data:image/...;base64,...)";
-                        return false;
-                    }
-                    std::vector<uint8_t> bytes = decode_base64(url.substr(comma + 7));
-                    if (bytes.empty()) {
-                        err = "Invalid base64 image payload";
-                        return false;
-                    }
+                    PromptSegment img;
+                    if (!decode_chat_image(url, img, err)) return false;
                     emit_role_header();
                     push_special("<|content_image|>");
-                    PromptSegment img;
-                    img.is_image = true;
-                    image_content_hash(bytes, img.hash1, img.hash2);
-                    img.image_bytes = std::move(bytes);
                     segs.push_back(std::move(img));
                     push_special("<|end_message|>");
                     has_images = true;
@@ -1352,11 +1362,21 @@ static bool build_embedded_chat_segments(
         const BpeTokenizer & bpe,
         const TokenizerData & tok,
         std::vector<PromptSegment> & segs,
+        bool & has_images,
         std::string & err) {
     try {
-        PromptSegment seg;
-        seg.toks = chat_template.render(body, std::stod(chat_effort_str(request)), bpe, tok);
-        segs.push_back(std::move(seg));
+        auto prompt = chat_template.render(body, std::stod(chat_effort_str(request)), bpe, tok);
+        for (size_t i = 0; i < prompt.text_chunks.size(); ++i) {
+            PromptSegment text;
+            text.toks = std::move(prompt.text_chunks[i]);
+            segs.push_back(std::move(text));
+            if (i < prompt.image_urls.size()) {
+                PromptSegment image;
+                if (!decode_chat_image(prompt.image_urls[i], image, err)) return false;
+                segs.push_back(std::move(image));
+            }
+        }
+        has_images = !prompt.image_urls.empty();
         return true;
     } catch (const std::exception & e) {
         err = std::string("Embedded chat template render failed: ") + e.what();
@@ -1718,6 +1738,7 @@ public:
                 << ",\"default_top_k\":" << cfg_.default_top_k
                 << ",\"default_min_p\":" << cfg_.default_min_p
                 << ",\"vision\":" << (vision_ ? "true" : "false")
+                << ",\"vision_backend\":" << json_str(vision_ ? (vision_->uses_cpu() ? "cpu" : "gpu") : "off")
                 << ",\"vram_gib\":" << vram
                 << ",\"llm_vram_gib\":" << llm_vram
                 << ",\"mtp_vram_gib\":" << mtp_vram
@@ -2651,9 +2672,8 @@ private:
                         if (!ok) continue;
 
                         // Check exact prefix cache hit on slot c (text and multimodal).
-                        // A cached multimodal prefix can span more segments than est_prompt_toks
-                        // (images up to 4096 tokens vs 1024 estimate), so require all cached
-                        // segments [c, c + hit_span) to be free and claim them atomically.
+                        // The cache can span more segments than this request's initial estimate.
+                        // Claim all cached segments atomically before reusing them.
                         {
                             int rseg = 0, roff = 0;
                             const int plen = match_slot_prefix(c, *cand, &rseg, &roff);
@@ -3151,7 +3171,7 @@ private:
                     const bool first_encode = !job->cur_vis_loaded;
                     const uint64_t next_gen = ++vis_encode_gen_;
                     if (!vision_->encode_image_bytes(seg.image_bytes.data(), seg.image_bytes.size(), job->cur_vis) ||
-                        (!first_encode && job->cur_vis.n_tokens != job->segs[job->seg_idx].n_tokens) ||
+                        (seg.n_tokens > 0 && job->cur_vis.n_tokens != seg.n_tokens) ||
                         job->cur_vis.n_tokens <= (first_encode ? 0 : job->seg_offset)) {
                         job->cur_vis_loaded = false;
                         job->cur_vis_gen = 0;
@@ -3163,6 +3183,11 @@ private:
                     }
                     job->cur_vis_loaded = true;
                     job->cur_vis_gen = next_gen;
+                    if (vision_->uses_cpu()) {
+                        std::printf("[vision] slot %d: %d image tokens | preproc=%.2f ms | cpu_encode=%.2f ms | upload=%.2f ms\n",
+                                    c, job->cur_vis.n_tokens, job->cur_vis.preproc_ms,
+                                    job->cur_vis.cpu_ms, job->cur_vis.upload_ms);
+                    }
                     if (first_encode) {
                         job->segs[job->seg_idx].n_tokens = job->cur_vis.n_tokens;
                         job->seg_offset = 0;
@@ -3198,6 +3223,7 @@ private:
                 }
                 std::vector<float> logits;
                 const float * ptr = job->cur_vis.d_embeds + (size_t)job->seg_offset * N_EMBD;
+                const auto image_prefill_start = std::chrono::steady_clock::now();
                 if (!eng_.prefill_embeds_slot_chunk(c, ptr, chunk, is_last_overall,
                                                     is_last_overall ? &logits : nullptr)) {
                     job->cur_vis_loaded = false;
@@ -3207,6 +3233,11 @@ private:
                     if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
                     finish_job(job, "stop", true, 500, "Vision embed prefill failed");
                     return;
+                }
+                if (vision_->uses_cpu()) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - image_prefill_start).count();
+                    std::printf("[vision] slot %d: prefilled %d image tokens in %.2f ms\n", c, chunk, ms);
                 }
                 job->seg_offset += chunk;
                 if (seg_done) {
@@ -3812,7 +3843,7 @@ private:
         std::string err;
         if (is_chat) {
             const bool rendered = chat_template_
-                ? build_embedded_chat_segments(*chat_template_, req.body, j, bpe_, eng_.tokenizer(), segs, err)
+                ? build_embedded_chat_segments(*chat_template_, req.body, j, bpe_, eng_.tokenizer(), segs, has_images, err)
                 : build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, err);
             if (!rendered) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
@@ -3873,13 +3904,21 @@ private:
         } else {
             // Text segments are already pre-tokenized on the HTTP thread (exact ids; shared by
             // the scheduler's prefix matcher and the multimodal prefill loop).
-            int est = 0;
-            for (const auto & sg : segs) {
-                if (sg.is_image) {
-                    est += 1024; // conservative per-image token estimate for initial span sizing
-                } else {
-                    est += (int)sg.toks.size();
+            int64_t est = 0;
+            for (auto & sg : segs) {
+                if (!sg.is_image) {
+                    est += sg.toks.size();
+                    continue;
                 }
+                if (vision_->uses_cpu()) {
+                    sg.n_tokens = vision_->count_cpu_image_tokens(sg.image_bytes.data(), sg.image_bytes.size());
+                    if (sg.n_tokens == 0) {
+                        send_http_response(fd, 400, "Bad Request", "application/json",
+                                           "{\"error\":{\"message\":\"Invalid image header, unsupported format, or CPU image limit exceeded\"}}");
+                        return;
+                    }
+                }
+                est += sg.n_tokens > 0 ? sg.n_tokens : 1024; // GPU image size is known after encode.
             }
             if (est + 16 >= req_max_ctx) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
@@ -4472,7 +4511,7 @@ int run_http_server(
             std::fprintf(stderr, "[serve] Embedded chat template compile failed: %s\n", e.what());
             return 1;
         }
-        std::printf("[serve] Using the embedded GGUF text chat template\n");
+        std::printf("[serve] Using the embedded GGUF chat template\n");
     }
     InklingServer srv(eng, bpe, drafter, vision, cfg, std::move(chat_template));
     std::printf("[serve] warming up HIP graphs & multi-slot batch kernels...\n");
@@ -4540,7 +4579,7 @@ int run_http_server(
                         "running this close to physical VRAM can silently spill buffers to PCIe GTT (severe decode slowdown) or OOM.\n"
                         "[nib]          Reduce -c or --slots, use --kv-type q4_1/q4_0, or pass --no-vision to regain headroom.\n",
                         (double)dev_free_b / (1024.0 * 1024.0));
-        } else if (vision != nullptr && dev_free_b < (size_t)1024 * 1024 * 1024) {
+        } else if (vision != nullptr && !vision->uses_cpu() && dev_free_b < (size_t)1024 * 1024 * 1024) {
             std::printf("[nib] NOTE: %.0f MiB free GPU VRAM with Vision enabled — each image transiently allocates its ViT workspace "
                         "(~%.0f MiB at 1080p, up to %.0f MiB at max resolution)%s.\n",
                         (double)dev_free_b / (1024.0 * 1024.0),

@@ -21,6 +21,11 @@ models/*.bin
 outputs/
 core
 core.*
+/agent/
+/results/runs/
+/results/vision/runs/
+/results/audit/*/
+__pycache__/
 
 # Editor & OS
 .DS_Store

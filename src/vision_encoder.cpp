@@ -5,6 +5,10 @@
 #include "vision_encoder.hpp"
 #include "kernels_iq.h"
 
+#ifdef NIB_CPU_VISION
+#include "vit_cpu.h"
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
@@ -22,11 +26,12 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
-#include <mutex>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -40,6 +45,15 @@ void repack_q8_0_to_soa(
 } // namespace detail
 
 namespace {
+
+constexpr size_t kCpuImageMaxBytes = 32 * 1024 * 1024;
+
+#ifdef NIB_CPU_VISION
+bool cpu_image_size_ok(int w, int h) {
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384 &&
+           (int64_t)w * h <= 16 * 1024 * 1024;
+}
+#endif
 
 static inline void v_hip_check(hipError_t err, const char * expr, int line) {
     if (err != hipSuccess) {
@@ -188,11 +202,21 @@ static void resize_rgb_bilinear(
 
 } // namespace
 
+struct VisionEncoder::CpuState {
+#ifdef NIB_CPU_VISION
+    strata_vit::VitCpu encoder;
+    int threads = 0;
+#endif
+};
+
+VisionEncoder::VisionEncoder() = default;
+
 VisionEncoder::~VisionEncoder() {
     destroy();
 }
 
 void VisionEncoder::destroy() {
+    cpu_.reset();
     release_workspace();
     if (d_proj_out_) (void)hipFree(d_proj_out_);
     d_proj_out_         = nullptr;
@@ -211,8 +235,61 @@ void VisionEncoder::destroy() {
     layers_.clear();
 }
 
+bool VisionEncoder::cpu_available() {
+#ifdef NIB_CPU_VISION
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool VisionEncoder::init_cpu(const std::string & mmproj_path, hipStream_t stream,
+                             VisionCpuOptions options) {
+#ifdef NIB_CPU_VISION
+    destroy();
+    hp_ = VisionHParams{};
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        strata_vit::Gguf gguf;
+        strata_vit::VitGeometry geometry;
+        std::string err;
+        if (!gguf.open(mmproj_path, err) ||
+            !strata_vit::vit_geometry_from_gguf(gguf, geometry, err)) {
+            throw std::runtime_error(err);
+        }
+        if (!geometry.inkling() || geometry.out_dim != N_EMBD ||
+            geometry.patch != hp_.patch_size || geometry.merge != hp_.n_merge) {
+            throw std::runtime_error("expected an Inkling 2 Mini projector with 2304 output channels");
+        }
+        if (options.max_tokens < 1 || options.max_tokens > VisionCpuOptions::max_supported_tokens) {
+            throw std::runtime_error("invalid CPU vision token limit");
+        }
+        auto state = std::make_unique<CpuState>();
+        if (!state->encoder.load(gguf, geometry, err)) throw std::runtime_error(err);
+        state->threads = options.threads > 0 ? options.threads :
+                         (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+        hp_.max_tokens = options.max_tokens;
+        stream_ = stream;
+        const double load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        std::printf("[vision] CPU projector '%s' loaded in %.2f ms (%s, %d threads, max %d tokens)\n",
+                    mmproj_path.c_str(), load_ms, state->encoder.isa_name(), state->threads, hp_.max_tokens);
+        cpu_ = std::move(state);
+        return true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "[vision] failed to load CPU projector '%s': %s\n",
+                     mmproj_path.c_str(), e.what());
+        return false;
+    }
+#else
+    std::fprintf(stderr, "[vision] CPU backend requires a build with -DNIB_CPU_VISION=ON\n");
+    return false;
+#endif
+}
+
 bool VisionEncoder::init(const std::string & mmproj_path, hipStream_t stream) {
     destroy();
+    hp_ = VisionHParams{};
     stream_ = stream;
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -493,6 +570,7 @@ static VisionArenaLayout vision_arena_layout(size_t n_pos, size_t pixels, size_t
 } // namespace
 
 size_t VisionEncoder::estimate_encode_bytes(int n_merged) const {
+    if (uses_cpu()) return projected_output_bytes(std::clamp(n_merged, 1, hp_.max_tokens));
     const size_t nm     = (size_t)std::max(1, n_merged);
     const size_t n_pos  = nm * hp_.n_merge * hp_.n_merge + 1;
     const size_t pixels = (n_pos - 1) * hp_.patch_size * hp_.patch_size;
@@ -527,15 +605,17 @@ bool VisionEncoder::ensure_output(int n_merged) {
     proj_out_cap_   = 0;
     const size_t bytes = v_align256((size_t)n_merged * hp_.proj_dim * sizeof(float));
     void * p = nullptr;
-    if (hipMalloc(&p, bytes) != hipSuccess) {
+    auto status = hipMalloc(&p, bytes);
+    if (status == hipSuccess) status = hipMemsetAsync(p, 0, bytes, stream_);
+    if (status != hipSuccess) {
+        if (p) (void)hipFree(p);
         (void)hipGetLastError();
-        std::fprintf(stderr, "[vision] hipMalloc(embeds output, %.1f MiB) failed\n",
-                     (double)bytes / (1024.0 * 1024.0));
+        std::fprintf(stderr, "[vision] allocate embeds output (%.1f MiB): %s\n",
+                     (double)bytes / (1024.0 * 1024.0), hipGetErrorString(status));
         scratch_vram_bytes_ = arena_bytes_;
         total_vram_bytes_   = weight_vram_bytes_ + scratch_vram_bytes_;
         return false;
     }
-    V_HIP_CHECK(hipMemsetAsync(p, 0, bytes, stream_));   // never read uninitialised VRAM (issue #1)
     d_proj_out_     = static_cast<float *>(p);
     proj_out_bytes_ = bytes;
     proj_out_cap_   = n_merged;
@@ -612,58 +692,78 @@ static bool is_webp_bytes(const uint8_t * data, size_t len) {
            std::memcmp(data + 8, "WEBP", 4) == 0;
 }
 
-static bool decode_webp_rgb(const uint8_t * data, size_t len,
-                            std::vector<uint8_t> & out_rgb, int & out_w, int & out_h) {
-    using WebPDecodeRGBFn = uint8_t * (*)(const uint8_t *, size_t, int *, int *);
-    using WebPFreeFn      = void (*)(void *);
-    static WebPDecodeRGBFn fn_decode = nullptr;
-    static WebPFreeFn      fn_free   = nullptr;
-    static bool            tried     = false;
-    static std::mutex      mu;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!tried) {
-            tried = true;
-            const char * names[] = { "libwebp.so.7", "libwebp.so.6", "libwebp.so" };
-            for (const char * nm : names) {
-                void * h = dlopen(nm, RTLD_LAZY | RTLD_LOCAL);
-                if (!h) continue;
-                auto dec = reinterpret_cast<WebPDecodeRGBFn>(dlsym(h, "WebPDecodeRGB"));
-                auto fr  = reinterpret_cast<WebPFreeFn>(dlsym(h, "WebPFree"));
-                if (dec && fr) {
-                    fn_decode = dec;
-                    fn_free   = fr;
-                    break;
-                }
-                dlclose(h);
-            }
+struct WebpApi {
+    uint8_t * (*decode)(const uint8_t *, size_t, int *, int *) = nullptr;
+    int (*info)(const uint8_t *, size_t, int *, int *) = nullptr;
+    void (*free)(void *) = nullptr;
+};
+
+const WebpApi & webp_api() {
+    static const WebpApi api = [] {
+        for (const char * name : {"libwebp.so.7", "libwebp.so.6", "libwebp.so"}) {
+            void * handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (!handle) continue;
+            WebpApi loaded;
+            loaded.decode = reinterpret_cast<decltype(loaded.decode)>(dlsym(handle, "WebPDecodeRGB"));
+            loaded.info = reinterpret_cast<decltype(loaded.info)>(dlsym(handle, "WebPGetInfo"));
+            loaded.free = reinterpret_cast<decltype(loaded.free)>(dlsym(handle, "WebPFree"));
+            if (loaded.decode && loaded.info && loaded.free) return loaded;
+            dlclose(handle);
         }
-    }
-    if (!fn_decode || !fn_free) {
+        return WebpApi{};
+    }();
+    return api;
+}
+
+bool decode_webp_rgb(const uint8_t * data, size_t len,
+                     std::vector<uint8_t> & out_rgb, int & out_w, int & out_h) {
+    const auto & api = webp_api();
+    if (!api.decode) {
         std::fprintf(stderr, "[vision] WebP image received, but libwebp runtime was not found\n");
         return false;
     }
-    int w = 0, h = 0;
-    uint8_t * rgb = fn_decode(data, len, &w, &h);
-    if (!rgb || w <= 0 || h <= 0) {
-        if (rgb) fn_free(rgb);
+    std::unique_ptr<uint8_t, decltype(api.free)> rgb(api.decode(data, len, &out_w, &out_h), api.free);
+    if (!rgb || out_w <= 0 || out_h <= 0) {
         std::fprintf(stderr, "[vision] WebPDecodeRGB failed\n");
         return false;
     }
-    out_w = w;
-    out_h = h;
-    out_rgb.assign(rgb, rgb + (size_t)w * (size_t)h * 3);
-    fn_free(rgb);
+    out_rgb.assign(rgb.get(), rgb.get() + (size_t)out_w * out_h * 3);
     return true;
 }
 
 } // namespace
+
+int VisionEncoder::cpu_tokens_for_size(int width, int height) const {
+#ifdef NIB_CPU_VISION
+    if (!uses_cpu() || !cpu_image_size_ok(width, height)) return 0;
+    const auto & geometry = cpu_->encoder.geometry();
+    const auto size = strata_vit::prepared_size(width, height, geometry, 0, hp_.max_tokens);
+    const int align = geometry.align();
+    const int rows = (size.w / align) * (size.h / align);
+    return rows <= hp_.max_tokens ? rows : 0;
+#else
+    return 0;
+#endif
+}
+
+int VisionEncoder::count_cpu_image_tokens(const uint8_t * data, size_t len) const {
+    if (!uses_cpu() || !data || len == 0 || len > kCpuImageMaxBytes) return 0;
+    int width = 0, height = 0;
+    if (is_webp_bytes(data, len)) {
+        const auto & api = webp_api();
+        if (!api.info || !api.info(data, len, &width, &height)) return 0;
+    } else if (!stbi_info_from_memory(data, (int)len, &width, &height, nullptr)) {
+        return 0;
+    }
+    return cpu_tokens_for_size(width, height);
+}
 
 bool VisionEncoder::encode_image_file(
     const std::string & image_path,
     VisionEncodeResult & out_res,
     std::vector<float> * out_host_embeds)
 {
+    out_res = {};
     std::ifstream ifs(image_path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         std::fprintf(stderr, "[vision] failed to open image file '%s'\n", image_path.c_str());
@@ -672,6 +772,10 @@ bool VisionEncoder::encode_image_file(
     const std::streamsize fsz = ifs.tellg();
     if (fsz <= 0) {
         std::fprintf(stderr, "[vision] image file '%s' is empty\n", image_path.c_str());
+        return false;
+    }
+    if (uses_cpu() && (size_t)fsz > kCpuImageMaxBytes) {
+        std::fprintf(stderr, "[vision] CPU input image exceeds 32 MiB\n");
         return false;
     }
     std::vector<uint8_t> bytes((size_t)fsz);
@@ -688,8 +792,13 @@ bool VisionEncoder::encode_image_bytes(
     VisionEncodeResult & out_res,
     std::vector<float> * out_host_embeds)
 {
-    if (!data || len == 0) return false;
+    out_res = {};
+    if (!data || len == 0 || len > (size_t)std::numeric_limits<int>::max()) return false;
     const auto t0 = std::chrono::steady_clock::now();
+    if (uses_cpu() && count_cpu_image_tokens(data, len) == 0) {
+        std::fprintf(stderr, "[vision] invalid image header, unsupported format, or CPU image limit exceeded\n");
+        return false;
+    }
     int w = 0, h = 0, ch = 0;
     bool ok = false;
     if (is_webp_bytes(data, len)) {
@@ -699,21 +808,76 @@ bool VisionEncoder::encode_image_bytes(
         }
         ok = encode_rgb_u8(webp_rgb.data(), w, h, out_res, out_host_embeds);
     } else {
-        uint8_t * rgb = stbi_load_from_memory(data, (int)len, &w, &h, &ch, 3);
+        std::unique_ptr<uint8_t, decltype(&stbi_image_free)> rgb(
+            stbi_load_from_memory(data, (int)len, &w, &h, &ch, 3), stbi_image_free);
         if (!rgb) {
             std::fprintf(stderr, "[vision] stbi_load_from_memory failed: %s\n",
                          stbi_failure_reason());
             return false;
         }
-        ok = encode_rgb_u8(rgb, w, h, out_res, out_host_embeds);
-        stbi_image_free(rgb);
+        ok = encode_rgb_u8(rgb.get(), w, h, out_res, out_host_embeds);
     }
     if (ok) {
         const double total_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();
-        out_res.preproc_ms = std::max(0.0, total_ms - out_res.gpu_ms);
+        out_res.preproc_ms = std::max(0.0, total_ms - out_res.gpu_ms - out_res.cpu_ms - out_res.upload_ms);
     }
     return ok;
+}
+
+bool VisionEncoder::encode_rgb_cpu(const uint8_t * rgb, int width, int height,
+                                   VisionEncodeResult & result, std::vector<float> * host_embeds) {
+#ifdef NIB_CPU_VISION
+    using Clock = std::chrono::steady_clock;
+    const int n_tokens = cpu_tokens_for_size(width, height);
+    if (!rgb || n_tokens == 0) return false;
+    const auto start = Clock::now();
+    try {
+        const auto & geometry = cpu_->encoder.geometry();
+        const int align = geometry.align();
+        strata_vit::ImageU8 image{width, height, {}};
+        image.rgb.assign(rgb, rgb + (size_t)width * height * 3);
+        strata_vit::PreparedImage prep;
+        std::string err;
+        if (!strata_vit::prepare_image(image, geometry, 0, hp_.max_tokens, prep, err)) {
+            throw std::runtime_error(err);
+        }
+        const auto encode_start = Clock::now();
+        std::vector<float> rows;
+        int nx = 0, ny = 0;
+        if (!cpu_->encoder.encode(prep, cpu_->threads, rows, nx, ny, err)) {
+            throw std::runtime_error(err);
+        }
+        if (nx != prep.w / align || ny != prep.h / align ||
+            nx * ny != n_tokens || rows.size() != (size_t)n_tokens * N_EMBD) {
+            throw std::runtime_error("unexpected CPU vision output shape");
+        }
+        const auto upload_start = Clock::now();
+        if (!ensure_output(n_tokens)) return false;
+        auto status = hipMemcpyAsync(d_proj_out_, rows.data(), projected_output_bytes(n_tokens),
+                                     hipMemcpyHostToDevice, stream_);
+        if (status == hipSuccess) status = hipStreamSynchronize(stream_);
+        if (status != hipSuccess) {
+            throw std::runtime_error(std::string("embedding upload failed: ") + hipGetErrorString(status));
+        }
+        result.n_tokens = n_tokens;
+        result.grid_w = prep.w / geometry.patch;
+        result.grid_h = prep.h / geometry.patch;
+        result.img_w = width;
+        result.img_h = height;
+        result.preproc_ms = std::chrono::duration<double, std::milli>(encode_start - start).count();
+        result.cpu_ms = std::chrono::duration<double, std::milli>(upload_start - encode_start).count();
+        result.upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - upload_start).count();
+        result.d_embeds = d_proj_out_;
+        if (host_embeds) *host_embeds = std::move(rows);
+        return true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "[vision] %s\n", e.what());
+        return false;
+    }
+#else
+    return false;
+#endif
 }
 
 bool VisionEncoder::encode_rgb_u8(
@@ -721,6 +885,8 @@ bool VisionEncoder::encode_rgb_u8(
     VisionEncodeResult & out_res,
     std::vector<float> * out_host_embeds)
 {
+    out_res = {};
+    if (uses_cpu()) return encode_rgb_cpu(rgb, width, height, out_res, out_host_embeds);
     const auto t_pre0 = std::chrono::steady_clock::now();
     const int align = hp_.patch_size * hp_.n_merge; // 40
     const int64_t max_pixels = (int64_t)hp_.max_tokens * align * align;

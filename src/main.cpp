@@ -128,7 +128,7 @@ static void print_usage(const char * argv0) {
         "  vision   -m <gguf> --mmproj <mmproj.gguf> --image <img.png> [--prompt <text>] [-c 262144] [-d 0] [-n 256] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--bench-vision 5] [--dump-embeds <path>] [--no-graph]\n"
         "  serve    -m <gguf> [--host 127.0.0.1] [--port 4444] [--model-name inkling-2-mini] [--slots 4] [-c 262848] [--strict-slot-ctx] [--max-slot-ctx N] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4]\n"
         "           [--default-temp 1.0] [--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] [--mtp models/mtp.safetensors] [--spec-threshold 0.8] [--draft-ctx 8192] [--mmproj <mmproj.gguf> | --no-vision] [--no-graph]\n"
-        "           [--embedded-chat-template]  Use the GGUF chat template for text chat requests\n"
+        "           [--embedded-chat-template]  Use the GGUF chat template for chat requests\n"
         "  selftest -m <gguf> [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--mtp models/mtp.safetensors] [--bench-mtp] [--cpu-embd] [--fp8-prefill]\n"
         "  --version  Print Nib version and target GPU architecture\n"
         "KV options:\n"
@@ -136,11 +136,15 @@ static void print_usage(const char * argv0) {
         "  --kv-type-global <q8_0|q4_1|q4_0>   override the global KV format\n"
         "  --kv-type-swa    <q8_0|q4_1|q4_0>   override the sliding-window KV format\n"
         "  Each side falls back to --kv-type, then the mode's default.\n"
+        "Vision options (vision / serve):\n"
+        "  --vision-backend <gpu|cpu>   GPU by default. CPU needs -DNIB_CPU_VISION=ON at build time.\n"
+        "  --vision-max-tokens N        CPU image token limit, default 1024 (1..4096)\n"
+        "  --vision-threads N           CPU encoder threads, default 0 (auto)\n"
         "VRAM options (bench / gen / vision / serve):\n"
         "  --cpu-embd | --no-cpu-embd   token_embd.weight (~469 MiB) in pinned GPU-mapped host RAM instead of VRAM\n"
         "                               (off by default; on < 22 GiB GPUs it is auto-enabled with --mtp + vision;\n"
         "                               selftest / ppl / oracle honour it only when given explicitly)\n"
-        "  --vision-keep-scratch        keep the ViT workspace resident between images (default: freed after each encode)\n"
+        "  --vision-keep-scratch        keep the GPU vision workspace between images\n"
         "  On GPUs with < 22 GiB VRAM, each unspecified KV format defaults to q4_1 and an unset -c is capped to keep\n"
         "  >= 768 MiB (>= ~1 GiB with vision) VRAM free; explicit flags are always respected.\n"
         "FP8 prefill & ubatch (every mode):\n"
@@ -186,6 +190,7 @@ struct VramProfileIn {
     std::string mtp_path;
     std::string mmproj_path;
     bool        vision_on     = false;
+    int         cpu_vision_max_tokens = 0;
     bool        explicit_ctx  = false;
     bool        explicit_kv_global = false;
     bool        explicit_kv_swa    = false;
@@ -232,21 +237,23 @@ static void apply_vram_profile(EngineConfig & cfg, const VramProfileIn & in) {
                ? DFlash2Drafter::estimate_vram_bytes()
                : file_size_or_zero(in.mtp_path) + (size_t)96 * 1024 * 1024)
         : 0;
-    const size_t vis_w_b    = in.vision_on ? file_size_or_zero(in.mmproj_path) : 0;
-    const size_t vis_ws_b   = in.vision_on ? VisionEncoder().estimate_max_encode_bytes() : 0;
+    const bool gpu_vision = in.vision_on && in.cpu_vision_max_tokens == 0;
+    const size_t vis_w_b = gpu_vision ? file_size_or_zero(in.mmproj_path) : 0;
+    const size_t vis_ws_b = gpu_vision ? VisionEncoder().estimate_max_encode_bytes() : 0;
+    const size_t vis_upload_b = VisionEncoder::projected_output_bytes(in.cpu_vision_max_tokens);
     const size_t runtime_b  = (size_t)(0.42 * kGiB);   // measured ~0.41 GiB on RX 7900 XT / WSL2 (MTP + vision + graphs)
-    const size_t headroom_b = in.vision_on
+    const size_t headroom_b = gpu_vision
         ? std::max((size_t)768 * 1024 * 1024, vis_ws_b + (size_t)512 * 1024 * 1024)
         : (size_t)768 * 1024 * 1024;
 
     // Free VRAM projected after loading everything with `c` and `host_embd`.
     auto projected_free = [&](const EngineConfig & c, bool host_embd) -> double {
-        const double used = (double)(host_embd ? model_b_host : model_b) + (double)mtp_b + (double)vis_w_b
+        const double used = (double)(host_embd ? model_b_host : model_b) + (double)mtp_b + (double)vis_w_b + vis_upload_b
                           + (double)runtime_b + (double)InklingEngine::estimate_state_bytes(c, mtp_on);
         return (double)dev_free - used;
     };
 
-    if (in.cpu_embd_flag < 0 && mtp_on && in.vision_on && !cfg.cpu_embd) {
+    if (in.cpu_embd_flag < 0 && mtp_on && gpu_vision && !cfg.cpu_embd) {
         cfg.cpu_embd = true;
         std::printf("[vram]   --cpu-embd not set, MTP + vision both loaded -> tok_embd in pinned host RAM (+%.1f MiB VRAM)\n",
                     (double)tok_embd_b / kMiB);
@@ -301,9 +308,9 @@ static void apply_vram_profile(EngineConfig & cfg, const VramProfileIn & in) {
                 "(target >= %.0f MiB%s)\n",
                 cfg.max_ctx, kv_name_of(cfg.kv_type_global), kv_name_of(cfg.kv_type_swa),
                 cfg.cpu_embd ? "on" : "off",
-                mtp_on ? "on" : "off", in.vision_on ? "on" : "off",
+                mtp_on ? "on" : "off", gpu_vision ? "gpu" : (in.vision_on ? "cpu" : "off"),
                 projected_free(cfg, cfg.cpu_embd) / kMiB, (double)headroom_b / kMiB,
-                in.vision_on ? ", incl. worst-case ViT workspace" : "");
+                gpu_vision ? ", incl. worst-case ViT workspace" : "");
     std::fflush(stdout);
 }
 
@@ -1091,6 +1098,9 @@ int main(int argc, char ** argv) {
     std::string serve_model_name = "inkling-2-mini";
     bool serve_embedded_chat_template = false;
     bool no_vision = false;
+    bool cpu_vision = false;
+    bool cpu_vision_options_given = false;
+    VisionCpuOptions cpu_vision_options;
     bool serve_strict_slot_ctx = false;
     int32_t serve_max_slot_ctx = 0;
     float serve_default_temp = 1.0f;
@@ -1137,7 +1147,35 @@ int main(int argc, char ** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-m" && i + 1 < argc) model_path = argv[++i];
-        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
+        else if (a == "--mmproj") {
+            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "--mmproj requires a projector path\n");
+                return 1;
+            }
+            mmproj_path = argv[++i];
+        }
+        else if (a == "--vision-backend") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            if ((mode != "vision" && mode != "serve") || (value != "cpu" && value != "gpu")) {
+                std::fprintf(stderr, "--vision-backend requires gpu or cpu in vision or serve mode\n");
+                return 1;
+            }
+            cpu_vision = value == "cpu";
+        }
+        else if (a == "--vision-threads" || a == "--vision-max-tokens") {
+            const bool threads = a == "--vision-threads";
+            const int min = threads ? 0 : 1;
+            const int max = threads ? 128 : VisionCpuOptions::max_supported_tokens;
+            const char * raw = i + 1 < argc ? argv[++i] : "";
+            char * end = nullptr;
+            const long value = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || value < min || value > max) {
+                std::fprintf(stderr, "%s requires an integer in %d..%d\n", a.c_str(), min, max);
+                return 1;
+            }
+            (threads ? cpu_vision_options.threads : cpu_vision_options.max_tokens) = (int)value;
+            cpu_vision_options_given = true;
+        }
         else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt_text = argv[++i];
         else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
@@ -1336,6 +1374,31 @@ int main(int argc, char ** argv) {
         else if (a == "--no-vision") no_vision = true;
     }
 
+    if (cpu_vision_options_given && !cpu_vision) {
+        std::fprintf(stderr, "CPU vision options require --vision-backend cpu\n");
+        return 1;
+    }
+    if (cpu_vision) {
+        if (no_vision) {
+            std::fprintf(stderr, "--vision-backend cpu conflicts with --no-vision\n");
+            return 1;
+        }
+        if (!VisionEncoder::cpu_available()) {
+            std::fprintf(stderr, "--vision-backend cpu requires -DNIB_CPU_VISION=ON at build time\n");
+            return 1;
+        }
+        if (vision_keep_scratch) {
+            std::fprintf(stderr, "--vision-keep-scratch requires the GPU vision backend\n");
+            return 1;
+        }
+        struct stat projector;
+        if (::stat(mmproj_path.c_str(), &projector) != 0 || !S_ISREG(projector.st_mode) ||
+            projector.st_size <= 0 || !std::ifstream(mmproj_path, std::ios::binary)) {
+            std::fprintf(stderr, "CPU vision requires a readable --mmproj file (got '%s')\n", mmproj_path.c_str());
+            return 1;
+        }
+    }
+
     cfg.kv_type_global = kv_type_global.value_or(kv_type.value_or(cfg.kv_type_global));
     cfg.kv_type_swa = kv_type_swa.value_or(kv_type.value_or(cfg.kv_type_swa));
     cfg.swa_cap = std::max(cfg.swa_cap, SWA_WINDOW + cfg.prefill_ubatch);
@@ -1359,6 +1422,7 @@ int main(int argc, char ** argv) {
         vin.mmproj_path   = mmproj_path;
         vin.vision_on     = (mode == "vision") ||
                             (mode == "serve" && !no_vision && file_size_or_zero(mmproj_path) > 0);
+        vin.cpu_vision_max_tokens = cpu_vision ? cpu_vision_options.max_tokens : 0;
         vin.explicit_ctx  = explicit_ctx;
         vin.explicit_kv_global = kv_type_global.has_value() || kv_type.has_value();
         vin.explicit_kv_swa    = kv_type_swa.has_value() || kv_type.has_value();
@@ -1673,9 +1737,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
         const int prefill_depth = depths.empty() ? 0 : depths[0];
-        if (cfg.max_ctx < prefill_depth + n_gen + 2048) {
-            cfg.max_ctx = prefill_depth + n_gen + 2048;
-        }
+        const int image_budget = cpu_vision ? std::max(2048, cpu_vision_options.max_tokens) : 2048;
+        cfg.max_ctx = std::max(cfg.max_ctx, prefill_depth + n_gen + image_budget);
 
         InklingEngine eng;
         if (!eng.init(model_path, cfg, false)) return 1;
@@ -1686,8 +1749,12 @@ int main(int argc, char ** argv) {
         }
 
         VisionEncoder vision;
-        if (!vision.init(mmproj_path, eng.stream())) return 1;
-        vision.set_keep_scratch(vision_keep_scratch);
+        if (cpu_vision) {
+            if (!vision.init_cpu(mmproj_path, eng.stream(), cpu_vision_options)) return 1;
+        } else {
+            if (!vision.init(mmproj_path, eng.stream())) return 1;
+            vision.set_keep_scratch(vision_keep_scratch);
+        }
 
         BpeTokenizer bpe;
         bpe.init(eng.tokenizer());
@@ -1706,6 +1773,9 @@ int main(int argc, char ** argv) {
                     vres.preproc_ms, vres.gpu_ms, total_vram_gib,
                     (double)eng.total_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
                     (double)vision.vram_bytes() / (1024.0 * 1024.0 * 1024.0));
+        if (cpu_vision) {
+            std::printf("[vision] CPU encode=%.2f ms | upload=%.2f ms\n", vres.cpu_ms, vres.upload_ms);
+        }
         {
             size_t fr = 0, tot = 0;
             (void)hipMemGetInfo(&fr, &tot);
@@ -1721,20 +1791,24 @@ int main(int argc, char ** argv) {
             // Synthetic microbenchmark: keep the arena resident so the loop times the
             // ViT, not hipMalloc/hipFree churn; restore the policy afterwards.
             const bool prev_keep = vision.keep_scratch();
-            vision.set_keep_scratch(true);
-            std::vector<double> gpu_times;
+            if (!cpu_vision) vision.set_keep_scratch(true);
+            std::vector<double> encode_times;
             for (int r = 0; r < bench_vision; ++r) {
                 VisionEncodeResult tmp;
                 if (!vision.encode_image_file(image_path, tmp, nullptr)) return 1;
-                gpu_times.push_back(tmp.gpu_ms);
+                encode_times.push_back(cpu_vision ? tmp.cpu_ms : tmp.gpu_ms);
+                if (cpu_vision) {
+                    std::printf("[vision-bench] rep %d | preproc=%.2f ms | cpu_encode=%.2f ms | upload=%.2f ms\n",
+                                r + 1, tmp.preproc_ms, tmp.cpu_ms, tmp.upload_ms);
+                }
             }
-            double mean = std::accumulate(gpu_times.begin(), gpu_times.end(), 0.0) / gpu_times.size();
+            double mean = std::accumulate(encode_times.begin(), encode_times.end(), 0.0) / encode_times.size();
             double var  = 0.0;
-            for (double x : gpu_times) var += (x - mean) * (x - mean);
-            double sd = (gpu_times.size() > 1) ? std::sqrt(var / (gpu_times.size() - 1)) : 0.0;
-            std::printf("[vision-bench] %d reps (warmed): gpu_encode = %.2f ± %.2f ms (%.1f img/s)\n",
-                        bench_vision, mean, sd, 1000.0 / mean);
-            vision.set_keep_scratch(prev_keep);
+            for (double x : encode_times) var += (x - mean) * (x - mean);
+            double sd = (encode_times.size() > 1) ? std::sqrt(var / (encode_times.size() - 1)) : 0.0;
+            std::printf("[vision-bench] %d reps (warmed): %s_encode = %.2f ± %.2f ms (%.1f img/s)\n",
+                        bench_vision, cpu_vision ? "cpu" : "gpu", mean, sd, 1000.0 / mean);
+            if (!cpu_vision) vision.set_keep_scratch(prev_keep);
         }
 
         if (!dump_embeds_path.empty()) {
@@ -1837,7 +1911,10 @@ int main(int argc, char ** argv) {
 
         VisionEncoder vision;
         VisionEncoder * vision_ptr = nullptr;
-        if (!no_vision && !mmproj_path.empty()) {
+        if (cpu_vision) {
+            if (!vision.init_cpu(mmproj_path, eng.stream(), cpu_vision_options)) return 1;
+            vision_ptr = &vision;
+        } else if (!no_vision && !mmproj_path.empty()) {
             std::ifstream vf(mmproj_path);
             if (vf.good()) {
                 vf.close();

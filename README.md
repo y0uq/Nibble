@@ -13,6 +13,24 @@ It runs end-to-end on **16 GB, 20 GB, and 24–48 GB AMD GPUs** via three native
 
 ---
 
+## Nibble fork options
+
+Nibble adds separate global and sliding-window KV formats, an opt-in GGUF chat
+template, and an optional CPU vision backend for Inkling 2 Mini. The benchmarks
+on this page describe upstream Nib unless labeled Nibble.
+
+- `--kv-type-global` and `--kv-type-swa` each accept `q8_0`, `q4_1`, or `q4_0`.
+  An unset side falls back to `--kv-type`, then to the command's usual default.
+  Both sides use Nib's existing Hadamard rotation. For the tested 262,144-token
+  GSQ-RCO IQ3_XXS setup, use `--kv-type-global q4_1 --kv-type-swa q8_0`.
+- `serve --embedded-chat-template` uses the template from the Inkling GGUF for
+  text, tools, and images. The native renderer is the default. With zero
+  reasoning effort, the embedded template follows the GGUF's generation prompt
+  and may take more tokens to open a visible reply than the native renderer.
+
+See the [mixed KV and template report](results/REPORT.md) for the controls,
+memory measurements, and fidelity checks.
+
 ## Performance Benchmarks (RX 7900 XTX, 262k Context)
 
 Measured natively on an **AMD Radeon RX 7900 XTX** with BetterBench (`0.6.1`, corpus `v1.0`, `--greedy`, cold nonce prefix cache, `--slots 8 -c 262848 --kv-type q8_0 --sparse-pages 224`, lossless DSpark MTP + Vision loaded, `23.08 GiB` total app VRAM):
@@ -284,6 +302,29 @@ Open **http://127.0.0.1:4444/** for the built-in Web UI, or connect any OpenAI-c
   --prompt "Describe this image in detail."
 ```
 
+For CPU vision, build with `-DNIB_CPU_VISION=ON`. This example serves Inkling
+with CPU vision, GPU language model weights, one slot, and sampled direct
+decoding on gfx1200:
+
+```bash
+cmake -S . -B build/nibble-cpu -DCMAKE_BUILD_TYPE=Release -DGPU_TARGET=gfx1200 -DNIB_CPU_VISION=ON
+cmake --build build/nibble-cpu --target nib -j4
+./build/nibble-cpu/nib serve \
+  -m models/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf \
+  --vision-backend cpu --mmproj models/mmproj-Inkling-2-Mini-F16.gguf --vision-threads 8 \
+  -c 262144 --slots 1 --ubatch 512 --no-cpu-embd --sparse-pages 0 \
+  --kv-type-global q4_1 --kv-type-swa q8_0 --embedded-chat-template \
+  --default-temp 1.0 --default-top-k 64 --default-top-p 1.0 --default-min-p 0.0 \
+  --host 127.0.0.1 --port 4444
+```
+
+Send images as base64 `data:image/...` URLs in Chat Completions. Use
+`reasoning_effort: "high"` for the tested thinking setting. Image rows count
+toward the request's context. `--vision-max-tokens` caps each CPU image at
+1,024 rows by default and accepts 1 through 4,096. `--vision-threads 0` selects
+half the detected hardware threads, up to 16. The CPU backend also works with
+the `vision` CLI for standalone encoding and greedy diagnostics.
+
 ### 4. Built-in Microbenchmarks, Self-Test & GPU Simulator
 ```bash
 ./build/nib bench -m models/Inkling-2-Mini-NVFP4-Mixed.gguf -d 0,8192,32768 -p 512 -n 128 --sparse-pages 224
@@ -318,3 +359,7 @@ nib/
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+The vendored [llama.cpp Jinja evaluator](third_party/llama-jinja/) and
+[PolyStrata CPU vision encoder](third_party/polystrata-vision/) ship with their
+own license notices.

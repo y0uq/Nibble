@@ -3,6 +3,7 @@
 #include "inkling_engine.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,25 +70,39 @@ struct VisionEncodeResult {
     int32_t            img_h     = 0;     // original (or resized) height
     double             preproc_ms = 0.0;  // host decode + pad/norm ms
     double             gpu_ms     = 0.0;  // pure GPU vision encoder + projector ms
+    double             cpu_ms     = 0.0;  // CPU vision encoder + projector ms
+    double             upload_ms  = 0.0;  // CPU backend's projected rows upload ms
     const float *      d_embeds   = nullptr; // device pointer [n_tokens, 2304] (valid until next encode)
+};
+
+struct VisionCpuOptions {
+    static constexpr int max_supported_tokens = 4096;
+    int max_tokens = 1024;
+    int threads = 0;
 };
 
 class VisionEncoder {
 public:
-    VisionEncoder() = default;
+    VisionEncoder();
     ~VisionEncoder();
 
     bool init(const std::string & mmproj_path, hipStream_t stream);
+    bool init_cpu(const std::string & mmproj_path, hipStream_t stream, VisionCpuOptions options);
+    static bool cpu_available();
+    bool uses_cpu() const { return cpu_ != nullptr; }
+    static size_t projected_output_bytes(int n_tokens) {
+        return (size_t)n_tokens * N_EMBD * sizeof(float);
+    }
     void destroy();
 
-    // Load PNG/JPG/BMP from disk, preprocess, and encode into device [n_tokens, 2304] FP32 embeddings.
+    // Load PNG, JPEG, BMP or WebP and produce device [n_tokens, 2304] FP32 embeddings.
     // Optionally copies embeddings to host if out_host_embeds != nullptr.
     bool encode_image_file(
         const std::string & image_path,
         VisionEncodeResult & out_res,
         std::vector<float> * out_host_embeds = nullptr);
 
-    // Decode encoded PNG/JPG/BMP bytes in memory and encode into device embeddings.
+    // Decode image bytes in memory and encode into device embeddings.
     bool encode_image_bytes(
         const uint8_t * data, size_t len,
         VisionEncodeResult & out_res,
@@ -98,6 +113,9 @@ public:
         const uint8_t * rgb, int width, int height,
         VisionEncodeResult & out_res,
         std::vector<float> * out_host_embeds = nullptr);
+
+    // CPU backend only. Read the image header and return its projected row count, or 0 on failure.
+    int count_cpu_image_tokens(const uint8_t * data, size_t len) const;
 
     const VisionHParams & hparams() const { return hp_; }
     // Resident VRAM right now: weights + live transient workspace (0 after an encode
@@ -126,6 +144,11 @@ public:
     size_t estimate_max_encode_bytes() const { return estimate_encode_bytes(hp_.max_tokens); }
 
 private:
+    struct CpuState;
+    std::unique_ptr<CpuState> cpu_;
+    int cpu_tokens_for_size(int width, int height) const;
+    bool encode_rgb_cpu(const uint8_t * rgb, int width, int height,
+                        VisionEncodeResult & result, std::vector<float> * host_embeds);
     bool ensure_scratch(int n_patches, int n_merged, int w_pad, int h_pad);
     bool ensure_output(int n_merged);
 
