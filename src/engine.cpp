@@ -79,6 +79,18 @@ constexpr bool FUSE_A   = true;  // A: dual mix + ctrl QKV3 + norm
 
 namespace inkling {
 
+struct KVLayout {
+    size_t qs_bytes_per_head;
+    size_t d_halves_per_head;
+};
+
+static constexpr KVLayout kv_layout(int32_t type) {
+    return {
+        (size_t)(type == KV_Q8_0 ? HEAD_DIM : HEAD_DIM / 2),
+        (size_t)(type == KV_Q4_1 ? HEAD_DIM / 16 : HEAD_DIM / 32),
+    };
+}
+
 InklingEngine::~InklingEngine() {
     if (decode_graph_exec_) {
         (void)hipGraphExecDestroy(decode_graph_exec_);
@@ -246,10 +258,9 @@ bool InklingEngine::init(const std::string & model_path, const EngineConfig & cf
     step7i_prime_occupancy();
     step7j_prime_occupancy();
 
-    const char * kv_name = (cfg_.kv_type == KV_Q4_1) ? "q4_1"
-                         : (cfg_.kv_type == KV_Q4_0) ? "q4_0" : "q8_0";
-    std::printf("[InklingEngine] Ready! max_ctx=%d slots=%d slot_ctx=%d ubatch=%d swa_cap=%d kv=%s sparse_pages=%d total_vram=%.2f GiB (weights=%.2f GiB, kv+scratch=%.2f GiB)\n",
-                cfg_.max_ctx, cfg_.n_slots, slot_ctx_, cfg_.prefill_ubatch, cfg_.swa_cap, kv_name, cfg_.sparse_pages,
+    std::printf("[InklingEngine] Ready! max_ctx=%d slots=%d slot_ctx=%d ubatch=%d swa_cap=%d kv_global=%s kv_swa=%s sparse_pages=%d total_vram=%.2f GiB (weights=%.2f GiB, kv+scratch=%.2f GiB)\n",
+                cfg_.max_ctx, cfg_.n_slots, slot_ctx_, cfg_.prefill_ubatch, cfg_.swa_cap,
+                kv_name_of(cfg_.kv_type_global), kv_name_of(cfg_.kv_type_swa), cfg_.sparse_pages,
                 (double)total_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 (double)weights_.total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                 (double)(total_vram_bytes_ - weights_.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
@@ -300,11 +311,10 @@ size_t InklingEngine::estimate_state_bytes(const EngineConfig & cfg_in, bool wit
     const size_t max_ctx = (size_t)std::max(0, cfg_in.max_ctx);
     const size_t swa_cap = (size_t)std::max<int32_t>(std::max(0, cfg_in.swa_cap), SWA_WINDOW + (int32_t)ub);
     auto A = [](size_t bytes) { return (bytes + 255) & ~(size_t)255; };
-    const size_t qs_bytes_per_head = (cfg_in.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
-    const size_t d_halves_per_head = (cfg_in.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
-    auto kv_bytes = [&](size_t cap) {
-        return 2 * A(cap * N_HEAD_KV * qs_bytes_per_head)
-             + 2 * A(cap * N_HEAD_KV * d_halves_per_head * sizeof(__half))
+    auto kv_bytes = [&](size_t cap, KVType type) {
+        const KVLayout layout = kv_layout(type);
+        return 2 * A(cap * N_HEAD_KV * layout.qs_bytes_per_head)
+             + 2 * A(cap * N_HEAD_KV * layout.d_halves_per_head * sizeof(__half))
              + A(cap * sizeof(int32_t));
     };
     const size_t sconv = A((size_t)N_SCONV_CHANNELS * N_CONV_HIST * sizeof(float));
@@ -312,13 +322,9 @@ size_t InklingEngine::estimate_state_bytes(const EngineConfig & cfg_in, bool wit
     size_t t = 0;
     // 1 / 1b. KV + short-conv state
     for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-        t += kv_bytes(is_swa_slot(s) ? swa_cap : max_ctx) + sconv;
-    }
-    for (int c = 1; c < n_slots; ++c) {
-        for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-            if (is_swa_slot(s)) t += kv_bytes(swa_cap);
-            t += sconv;
-        }
+        t += (is_swa_slot(s) ? n_slots * kv_bytes(swa_cap, cfg_in.kv_type_swa)
+                             : kv_bytes(max_ctx, cfg_in.kv_type_global))
+           + n_slots * sconv;
     }
     // 2. meta / ids
     t += A(sizeof(StepMeta)) + A(sizeof(int32_t)) + A(ub * sizeof(int32_t));
@@ -391,21 +397,28 @@ size_t InklingEngine::estimate_state_bytes(const EngineConfig & cfg_in, bool wit
 }
 
 void InklingEngine::alloc_state_and_scratch() {
+    size_t global_bytes = 0;
+    size_t swa_bytes = 0;
+    auto alloc_kv = [&](KVCacheSlot & kv, bool swa) {
+        kv.cap = swa ? cfg_.swa_cap : cfg_.max_ctx;
+        kv.kv_type = swa ? cfg_.kv_type_swa : cfg_.kv_type_global;
+        kv.is_swa = swa;
+        const KVLayout layout = kv_layout(kv.kv_type);
+        const size_t qs_count = (size_t)kv.cap * N_HEAD_KV * layout.qs_bytes_per_head;
+        const size_t d_count = (size_t)kv.cap * N_HEAD_KV * layout.d_halves_per_head;
+        const size_t before = total_vram_bytes_;
+        kv.k_qs  = alloc_gpu<int8_t>(qs_count, state_allocs_, total_vram_bytes_, stream_);
+        kv.k_d   = alloc_gpu<__half>(d_count, state_allocs_, total_vram_bytes_, stream_);
+        kv.v_qs  = alloc_gpu<int8_t>(qs_count, state_allocs_, total_vram_bytes_, stream_);
+        kv.v_d   = alloc_gpu<__half>(d_count, state_allocs_, total_vram_bytes_, stream_);
+        kv.k_pos = alloc_gpu<int32_t>((size_t)kv.cap, state_allocs_, total_vram_bytes_, stream_);
+        (swa ? swa_bytes : global_bytes) += total_vram_bytes_ - before;
+    };
+
     // 1. Allocate KV cache & short-conv recurrent state for all 48 virtual slots (slot 0)
-    const size_t qs_bytes_per_head = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
-    const size_t d_halves_per_head = (cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
     for (int s = 0; s < N_LAYER_SLOTS; ++s) {
-        const bool swa = is_swa_slot(s);
-        const int32_t cap = swa ? cfg_.swa_cap : cfg_.max_ctx;
         auto & kv = kv_slots_[s];
-        kv.cap     = cap;
-        kv.kv_type = (int32_t)cfg_.kv_type;
-        kv.is_swa  = swa;
-        kv.k_qs    = alloc_gpu<int8_t>((size_t)cap * N_HEAD_KV * qs_bytes_per_head, state_allocs_, total_vram_bytes_, stream_);
-        kv.k_d     = alloc_gpu<__half>((size_t)cap * N_HEAD_KV * d_halves_per_head, state_allocs_, total_vram_bytes_, stream_);
-        kv.v_qs    = alloc_gpu<int8_t>((size_t)cap * N_HEAD_KV * qs_bytes_per_head, state_allocs_, total_vram_bytes_, stream_);
-        kv.v_d     = alloc_gpu<__half>((size_t)cap * N_HEAD_KV * d_halves_per_head, state_allocs_, total_vram_bytes_, stream_);
-        kv.k_pos   = alloc_gpu<int32_t>((size_t)cap,                                state_allocs_, total_vram_bytes_, stream_);
+        alloc_kv(kv, is_swa_slot(s));
 
         sconv_slots_[s].hist = alloc_gpu<float>((size_t)N_SCONV_CHANNELS * N_CONV_HIST, state_allocs_, total_vram_bytes_, stream_);
 
@@ -418,19 +431,13 @@ void InklingEngine::alloc_state_and_scratch() {
     for (int c = 1; c < cfg_.n_slots; ++c) {
         for (int s = 0; s < N_LAYER_SLOTS; ++s) {
             if (is_swa_slot(s)) {
-                auto & kv = slot_swa_kv_[c][s];
-                kv.cap     = cfg_.swa_cap;
-                kv.kv_type = (int32_t)cfg_.kv_type;
-                kv.is_swa  = true;
-                kv.k_qs    = alloc_gpu<int8_t>((size_t)cfg_.swa_cap * N_HEAD_KV * qs_bytes_per_head, state_allocs_, total_vram_bytes_, stream_);
-                kv.k_d     = alloc_gpu<__half>((size_t)cfg_.swa_cap * N_HEAD_KV * d_halves_per_head, state_allocs_, total_vram_bytes_, stream_);
-                kv.v_qs    = alloc_gpu<int8_t>((size_t)cfg_.swa_cap * N_HEAD_KV * qs_bytes_per_head, state_allocs_, total_vram_bytes_, stream_);
-                kv.v_d     = alloc_gpu<__half>((size_t)cfg_.swa_cap * N_HEAD_KV * d_halves_per_head, state_allocs_, total_vram_bytes_, stream_);
-                kv.k_pos   = alloc_gpu<int32_t>((size_t)cfg_.swa_cap,                                state_allocs_, total_vram_bytes_, stream_);
+                alloc_kv(slot_swa_kv_[c][s], true);
             }
             slot_sconv_[c][s].hist = alloc_gpu<float>((size_t)N_SCONV_CHANNELS * N_CONV_HIST, state_allocs_, total_vram_bytes_, stream_);
         }
     }
+    std::printf("[InklingEngine] KV allocations: global=%zu bytes SWA=%zu bytes (including positions)\n",
+                global_bytes, swa_bytes);
 
     const size_t ub = (size_t)cfg_.prefill_ubatch;
 
@@ -603,12 +610,12 @@ KVCacheSlot InklingEngine::slot_kv_view(int slot_id, int layer_slot) const {
     }
     KVCacheSlot v = kv_slots_[layer_slot];
     const size_t base = (size_t)slot_id * (size_t)slot_ctx_;
-    const size_t qs_bytes_per_head = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
-    const size_t d_halves_per_head = (cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
-    v.k_qs  += base * qs_bytes_per_head;
-    v.k_d   += base * d_halves_per_head;
-    v.v_qs  += base * qs_bytes_per_head;
-    v.v_d   += base * d_halves_per_head;
+    const KVLayout layout = kv_layout(v.kv_type);
+    // Keep cap as the head stride of the original global allocation.
+    v.k_qs  += base * layout.qs_bytes_per_head;
+    v.k_d   += base * layout.d_halves_per_head;
+    v.v_qs  += base * layout.qs_bytes_per_head;
+    v.v_d   += base * layout.d_halves_per_head;
     v.k_pos += base;
     return v;
 }
@@ -751,10 +758,9 @@ bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
     const int32_t pos = slot_pos_[0];
     if (pos <= 0 || cur_pos_ != pos) return false;
 
-    const size_t qs_bytes_per_head = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
-    const size_t d_halves_per_head = (cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
-    const size_t qs_bytes   = (size_t)cfg_.swa_cap * N_HEAD_KV * qs_bytes_per_head;
-    const size_t d_bytes    = (size_t)cfg_.swa_cap * N_HEAD_KV * d_halves_per_head * sizeof(__half);
+    const KVLayout layout = kv_layout(cfg_.kv_type_swa);
+    const size_t qs_bytes   = (size_t)cfg_.swa_cap * N_HEAD_KV * layout.qs_bytes_per_head;
+    const size_t d_bytes    = (size_t)cfg_.swa_cap * N_HEAD_KV * layout.d_halves_per_head * sizeof(__half);
     const size_t kpos_bytes = (size_t)cfg_.swa_cap * sizeof(int32_t);
     const size_t per_swa    = 2 * qs_bytes + 2 * d_bytes + kpos_bytes;
     const size_t sconv_elems = (size_t)N_SCONV_CHANNELS * N_CONV_HIST;
@@ -790,12 +796,14 @@ bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
     HIP_CHECK(hipStreamSynchronize(stream_));
     out.pos     = pos;
     out.swa_cap = cfg_.swa_cap;
-    out.kv_type = cfg_.kv_type;
+    out.kv_type_global = cfg_.kv_type_global;
+    out.kv_type_swa = cfg_.kv_type_swa;
     return true;
 }
 
 bool InklingEngine::restore_slot0_checkpoint(const Slot0Checkpoint & ckpt) {
-    if (ckpt.pos <= 0 || ckpt.swa_cap != cfg_.swa_cap || ckpt.kv_type != cfg_.kv_type) {
+    if (ckpt.pos <= 0 || ckpt.swa_cap != cfg_.swa_cap ||
+        ckpt.kv_type_global != cfg_.kv_type_global || ckpt.kv_type_swa != cfg_.kv_type_swa) {
         return false;
     }
     const int32_t old_pos = slot_pos_[0];
@@ -803,10 +811,9 @@ bool InklingEngine::restore_slot0_checkpoint(const Slot0Checkpoint & ckpt) {
         return false;
     }
 
-    const size_t qs_bytes_per_head = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
-    const size_t d_halves_per_head = (cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
-    const size_t qs_bytes   = (size_t)cfg_.swa_cap * N_HEAD_KV * qs_bytes_per_head;
-    const size_t d_bytes    = (size_t)cfg_.swa_cap * N_HEAD_KV * d_halves_per_head * sizeof(__half);
+    const KVLayout layout = kv_layout(cfg_.kv_type_swa);
+    const size_t qs_bytes   = (size_t)cfg_.swa_cap * N_HEAD_KV * layout.qs_bytes_per_head;
+    const size_t d_bytes    = (size_t)cfg_.swa_cap * N_HEAD_KV * layout.d_halves_per_head * sizeof(__half);
     const size_t kpos_bytes = (size_t)cfg_.swa_cap * sizeof(int32_t);
     const size_t per_swa    = 2 * qs_bytes + 2 * d_bytes + kpos_bytes;
     const size_t sconv_elems = (size_t)N_SCONV_CHANNELS * N_CONV_HIST;

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -118,23 +119,29 @@ static void print_usage(const char * argv0) {
         "Nib v%s (%s)\n"
         "Usage: %s <mode> [options]\n"
         "Modes:\n"
-        "  bench    -m <gguf> [-c <max_ctx=262144>] [-d 0,8192,32768] [-p 512] [-n 128] [-r 3] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--no-graph]\n"
+        "  bench    -m <gguf> [-c <max_ctx=262144>] [-d 0,8192,32768] [-p 512] [-n 128] [-r 3] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--no-graph]\n"
         "           [--wo-v3 off|auto|alt2|cache] [--moe-gu-v3 off|auto|alt|cache|ship|ship3] [--moe-dn-v3 off|auto|alt|cache] [--moe-fused-v3 off|auto|cache]\n"
-        "  ppl      -m <gguf> -t <token_ids.txt> [-c 512] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--decode-ub1] [--no-graph]\n"
-        "  oracle   -m <gguf> -t <token_ids.txt> -o <out_logits.bin> [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--decode-ub1]\n"
-        "  gen      -m <gguf> --prompt-file <text.txt> [-n 32] [-c 262144] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--no-graph]\n"
+        "  ppl      -m <gguf> -t <token_ids.txt> [-c 512] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--decode-ub1] [--no-graph]\n"
+        "  oracle   -m <gguf> -t <token_ids.txt> -o <out_logits.bin> [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--decode-ub1]\n"
+        "  gen      -m <gguf> --prompt-file <text.txt> [-n 32] [-c 262144] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--no-graph]\n"
         "           [--mtp models/mtp.safetensors] [--spec-threshold 0.8] [--draft-ctx 8192] [--no-verify-batch]\n"
-        "  vision   -m <gguf> --mmproj <mmproj.gguf> --image <img.png> [--prompt <text>] [-c 262144] [-d 0] [-n 256] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--bench-vision 5] [--dump-embeds <path>] [--no-graph]\n"
-        "  serve    -m <gguf> [--host 127.0.0.1] [--port 4444] [--model-name inkling-2-mini] [--slots 4] [-c 262848] [--strict-slot-ctx] [--max-slot-ctx N] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4]\n"
+        "  vision   -m <gguf> --mmproj <mmproj.gguf> --image <img.png> [--prompt <text>] [-c 262144] [-d 0] [-n 256] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--bench-vision 5] [--dump-embeds <path>] [--no-graph]\n"
+        "  serve    -m <gguf> [--host 127.0.0.1] [--port 4444] [--model-name inkling-2-mini] [--slots 4] [-c 262848] [--strict-slot-ctx] [--max-slot-ctx N] [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4]\n"
         "           [--default-temp 1.0] [--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] [--mtp models/mtp.safetensors] [--spec-threshold 0.8] [--draft-ctx 8192] [--mmproj <mmproj.gguf> | --no-vision] [--no-graph]\n"
-        "  selftest -m <gguf> [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--mtp models/mtp.safetensors] [--bench-mtp] [--cpu-embd] [--fp8-prefill]\n"
+        "           [--embedded-chat-template]  Use the GGUF chat template for text chat requests\n"
+        "  selftest -m <gguf> [--kv-type FORMAT] [--kv-type-global FORMAT] [--kv-type-swa FORMAT] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--mtp models/mtp.safetensors] [--bench-mtp] [--cpu-embd] [--fp8-prefill]\n"
         "  --version  Print Nib version and target GPU architecture\n"
+        "KV options:\n"
+        "  --kv-type        <q8_0|q4_1|q4_0>   set both KV formats unless overridden\n"
+        "  --kv-type-global <q8_0|q4_1|q4_0>   override the global KV format\n"
+        "  --kv-type-swa    <q8_0|q4_1|q4_0>   override the sliding-window KV format\n"
+        "  Each side falls back to --kv-type, then the mode's default.\n"
         "VRAM options (bench / gen / vision / serve):\n"
         "  --cpu-embd | --no-cpu-embd   token_embd.weight (~469 MiB) in pinned GPU-mapped host RAM instead of VRAM\n"
         "                               (off by default; on < 22 GiB GPUs it is auto-enabled with --mtp + vision;\n"
         "                               selftest / ppl / oracle honour it only when given explicitly)\n"
         "  --vision-keep-scratch        keep the ViT workspace resident between images (default: freed after each encode)\n"
-        "  On GPUs with < 22 GiB VRAM, an unset --kv-type defaults to q4_1 and an unset -c is capped to keep\n"
+        "  On GPUs with < 22 GiB VRAM, each unspecified KV format defaults to q4_1 and an unset -c is capped to keep\n"
         "  >= 768 MiB (>= ~1 GiB with vision) VRAM free; explicit flags are always respected.\n"
         "FP8 prefill & ubatch (every mode):\n"
         "  --ubatch <512|1024>          prefill micro-batch size (default 512; env INKLING_UBATCH=512|1024;\n"
@@ -180,13 +187,10 @@ struct VramProfileIn {
     std::string mmproj_path;
     bool        vision_on     = false;
     bool        explicit_ctx  = false;
-    bool        explicit_kv   = false;
+    bool        explicit_kv_global = false;
+    bool        explicit_kv_swa    = false;
     int         cpu_embd_flag = -1;  // -1 unset, 0 --no-cpu-embd, 1 --cpu-embd
 };
-
-static const char * kv_name_of(KVType t) {
-    return (t == KV_Q4_1) ? "q4_1" : (t == KV_Q4_0) ? "q4_0" : "q8_0";
-}
 
 static void apply_vram_profile(EngineConfig & cfg, const VramProfileIn & in) {
     if (in.cpu_embd_flag >= 0) cfg.cpu_embd = (in.cpu_embd_flag == 1);
@@ -203,10 +207,8 @@ static void apply_vram_profile(EngineConfig & cfg, const VramProfileIn & in) {
                 (double)dev_total / kGiB, (double)dev_free / kGiB);
     cfg.report_state_estimate = true;
 
-    if (!in.explicit_kv && cfg.kv_type != KV_Q4_1) {
-        cfg.kv_type = KV_Q4_1;
-        std::printf("[vram]   --kv-type not set -> q4_1 (5.0 bits/val, ~40%% of q8_0 KV bytes; PPL-neutral on this model)\n");
-    }
+    if (!in.explicit_kv_global) cfg.kv_type_global = KV_Q4_1;
+    if (!in.explicit_kv_swa)    cfg.kv_type_swa = KV_Q4_1;
 
     const bool   mtp_on       = !in.mtp_path.empty();
     const size_t file_b       = file_size_or_zero(in.model_path);
@@ -295,9 +297,10 @@ static void apply_vram_profile(EngineConfig & cfg, const VramProfileIn & in) {
         }
     }
 
-    std::printf("[vram]   profile: -c %d | kv=%s | cpu_embd=%s | mtp=%s | vision=%s | projected free after load ~%.0f MiB "
+    std::printf("[vram]   profile: -c %d | kv_global=%s kv_swa=%s | cpu_embd=%s | mtp=%s | vision=%s | projected free after load ~%.0f MiB "
                 "(target >= %.0f MiB%s)\n",
-                cfg.max_ctx, kv_name_of(cfg.kv_type), cfg.cpu_embd ? "on" : "off",
+                cfg.max_ctx, kv_name_of(cfg.kv_type_global), kv_name_of(cfg.kv_type_swa),
+                cfg.cpu_embd ? "on" : "off",
                 mtp_on ? "on" : "off", in.vision_on ? "on" : "off",
                 projected_free(cfg, cfg.cpu_embd) / kMiB, (double)headroom_b / kMiB,
                 in.vision_on ? ", incl. worst-case ViT workspace" : "");
@@ -1086,6 +1089,7 @@ int main(int argc, char ** argv) {
     std::string serve_host = "127.0.0.1";
     int serve_port = 4444;
     std::string serve_model_name = "inkling-2-mini";
+    bool serve_embedded_chat_template = false;
     bool no_vision = false;
     bool serve_strict_slot_ctx = false;
     int32_t serve_max_slot_ctx = 0;
@@ -1106,7 +1110,7 @@ int main(int argc, char ** argv) {
     int bench_vision = 0;
     bool decode_ub1  = false;
     bool explicit_ctx = false;
-    bool explicit_kv  = false;
+    std::optional<KVType> kv_type, kv_type_global, kv_type_swa;
     int  cpu_embd_flag = -1;          // -1 unset, 0 --no-cpu-embd, 1 --cpu-embd
     bool vision_keep_scratch = false;
 
@@ -1180,16 +1184,23 @@ int main(int argc, char ** argv) {
             }
         }
         else if (a == "--no-fp8-prefill") cfg.fp8_prefill = FP8_PREFILL_OFF;
-        else if (a == "--kv-type" && i + 1 < argc) {
-            explicit_kv = true;
-            std::string kt = argv[++i];
-            if (kt == "q8_0") cfg.kv_type = KV_Q8_0;
-            else if (kt == "q4_1") cfg.kv_type = KV_Q4_1;
-            else if (kt == "q4_0") cfg.kv_type = KV_Q4_0;
-            else {
-                std::fprintf(stderr, "Unknown --kv-type '%s' (expected q8_0, q4_1, or q4_0)\n", kt.c_str());
+        else if (a == "--kv-type" || a == "--kv-type-global" || a == "--kv-type-swa") {
+            if (i + 1 == argc || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "Missing value for %s (expected q8_0, q4_1, or q4_0)\n", a.c_str());
                 return 1;
             }
+            const std::string kt = argv[++i];
+            KVType type;
+            if (kt == "q8_0") type = KV_Q8_0;
+            else if (kt == "q4_1") type = KV_Q4_1;
+            else if (kt == "q4_0") type = KV_Q4_0;
+            else {
+                std::fprintf(stderr, "Unknown %s '%s' (expected q8_0, q4_1, or q4_0)\n", a.c_str(), kt.c_str());
+                return 1;
+            }
+            if (a == "--kv-type-global") kv_type_global = type;
+            else if (a == "--kv-type-swa") kv_type_swa = type;
+            else kv_type = type;
         }
         else if (a == "-p" && i + 1 < argc) {
             if (mode == "vision") prompt_text = argv[++i];
@@ -1305,6 +1316,13 @@ int main(int argc, char ** argv) {
         else if (a == "--host" && i + 1 < argc) serve_host = argv[++i];
         else if (a == "--port" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
         else if (a == "--model-name" && i + 1 < argc) serve_model_name = argv[++i];
+        else if (a == "--embedded-chat-template") {
+            if (mode != "serve") {
+                std::fprintf(stderr, "--embedded-chat-template is only available in serve mode\n");
+                return 1;
+            }
+            serve_embedded_chat_template = true;
+        }
         else if (a == "--slots" && i + 1 < argc) {
             cfg.n_slots = std::atoi(argv[++i]);
             explicit_slots = true;
@@ -1318,6 +1336,8 @@ int main(int argc, char ** argv) {
         else if (a == "--no-vision") no_vision = true;
     }
 
+    cfg.kv_type_global = kv_type_global.value_or(kv_type.value_or(cfg.kv_type_global));
+    cfg.kv_type_swa = kv_type_swa.value_or(kv_type.value_or(cfg.kv_type_swa));
     cfg.swa_cap = std::max(cfg.swa_cap, SWA_WINDOW + cfg.prefill_ubatch);
 
     if (mode == "serve" && !explicit_slots) {
@@ -1340,7 +1360,8 @@ int main(int argc, char ** argv) {
         vin.vision_on     = (mode == "vision") ||
                             (mode == "serve" && !no_vision && file_size_or_zero(mmproj_path) > 0);
         vin.explicit_ctx  = explicit_ctx;
-        vin.explicit_kv   = explicit_kv;
+        vin.explicit_kv_global = kv_type_global.has_value() || kv_type.has_value();
+        vin.explicit_kv_swa    = kv_type_swa.has_value() || kv_type.has_value();
         vin.cpu_embd_flag = cpu_embd_flag;
         apply_vram_profile(cfg, vin);
     }
@@ -1512,9 +1533,9 @@ int main(int argc, char ** argv) {
         BpeTokenizer bpe;
         bpe.init(eng.tokenizer());
         const auto toks = bpe.encode(text);
-        std::printf("[gen] prompt: %zu bytes -> %zu tokens | n_gen=%d | kv=%s | sparse_pages=%d | max_ctx=%d\n",
+        std::printf("[gen] prompt: %zu bytes -> %zu tokens | n_gen=%d | kv_global=%s kv_swa=%s | sparse_pages=%d | max_ctx=%d\n",
                     text.size(), toks.size(), n_gen,
-                    (cfg.kv_type == KV_Q4_1) ? "q4_1" : (cfg.kv_type == KV_Q4_0) ? "q4_0" : "q8_0",
+                    kv_name_of(cfg.kv_type_global), kv_name_of(cfg.kv_type_swa),
                     cfg.sparse_pages, cfg.max_ctx);
         std::fflush(stdout);
         if (toks.size() < 1 || (int)toks.size() + n_gen + 8 > cfg.max_ctx) {
@@ -1837,10 +1858,12 @@ int main(int argc, char ** argv) {
         scfg.host = serve_host;
         scfg.port = serve_port;
         scfg.model_name = serve_model_name;
+        scfg.embedded_chat_template = serve_embedded_chat_template;
         scfg.spec_threshold = spec_threshold;
         scfg.mtp_enabled = (drafter_ptr != nullptr);
         scfg.vision_enabled = (vision_ptr != nullptr);
-        scfg.kv_type_name = (cfg.kv_type == KV_Q4_1) ? "q4_1" : (cfg.kv_type == KV_Q4_0) ? "q4_0" : "q8_0";
+        scfg.kv_type_global = kv_name_of(cfg.kv_type_global);
+        scfg.kv_type_swa = kv_name_of(cfg.kv_type_swa);
         scfg.sparse_pages = cfg.sparse_pages;
         scfg.n_slots = eng.num_slots();
         scfg.strict_slot_ctx = serve_strict_slot_ctx;

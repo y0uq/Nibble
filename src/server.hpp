@@ -16,7 +16,9 @@ struct ServerConfig {
     float       spec_threshold = 0.8f;
     bool        mtp_enabled = false;
     bool        vision_enabled = false;
-    std::string kv_type_name = "q8_0";
+    bool        embedded_chat_template = false;
+    std::string kv_type_global = "q8_0";
+    std::string kv_type_swa = "q8_0";
     int         sparse_pages = 0;
     int         n_slots = 4;
     bool        strict_slot_ctx = false;

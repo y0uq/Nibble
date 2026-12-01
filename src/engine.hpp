@@ -16,11 +16,16 @@ namespace inkling {
 // Step 8A: widest speculative verify call (anchor + 7 drafts).
 static constexpr int MAX_VERIFY_TOKENS = 8;
 
+inline const char * kv_name_of(KVType type) {
+    return type == KV_Q4_1 ? "q4_1" : type == KV_Q4_0 ? "q4_0" : "q8_0";
+}
+
 struct EngineConfig {
     int32_t max_ctx       = 262144; // 256k default (global KV cache slots)
     int32_t swa_cap       = SWA_WINDOW + MAX_UBATCH; // 1536 ring buffer for SWA layers
     int32_t n_slots       = 1;      // concurrent stream slots (1..MAX_CONCURRENT_SLOTS); server defaults to 4
-    KVType  kv_type       = KV_Q8_0;
+    KVType  kv_type_global = KV_Q8_0;
+    KVType  kv_type_swa    = KV_Q8_0;
     bool    use_hip_graph = true;
     int32_t sparse_pages  = 0; // 0 = dense Global FA; >= SPARSE_MIN_PAGES = Quest block-sparse
 
@@ -216,7 +221,8 @@ public:
     struct Slot0Checkpoint {
         int32_t pos = 0;
         int32_t swa_cap = 0;
-        KVType  kv_type = KV_Q8_0;
+        KVType  kv_type_global = KV_Q8_0;
+        KVType  kv_type_swa = KV_Q8_0;
         std::vector<uint8_t> swa_blob;   // packed SWA slots: k_qs, k_d, v_qs, v_d, k_pos
         std::vector<float>   sconv_blob; // packed sconv_slots_[0..N_LAYER_SLOTS-1].hist
     };

@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "chat_template.hpp"
 #include "server_ui.hpp"
 #include "nib_logo.hpp"
 #include "kernels_mtp_verify.h"
@@ -1082,18 +1083,7 @@ static std::string format_effort_str(const JsonVal * v) {
     return std::string(buf);
 }
 
-static bool build_inkling_chat_segments(
-        const JsonVal & req_json,
-        const BpeTokenizer & bpe,
-        std::vector<PromptSegment> & segs,
-        bool & has_images,
-        bool & primed_text,
-        std::string & err) {
-    const JsonVal * msgs = req_json.get("messages");
-    if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
-        err = "Missing or empty 'messages' array";
-        return false;
-    }
+static std::string chat_effort_str(const JsonVal & req_json) {
     const JsonVal * eff_val = req_json.get("reasoning_effort");
     bool enable_thinking_off = false;
     if (!eff_val) {
@@ -1110,7 +1100,22 @@ static bool build_inkling_chat_segments(
             }
         }
     }
-    const std::string effort_str = enable_thinking_off ? "0" : format_effort_str(eff_val);
+    return enable_thinking_off ? "0" : format_effort_str(eff_val);
+}
+
+static bool build_inkling_chat_segments(
+        const JsonVal & req_json,
+        const BpeTokenizer & bpe,
+        std::vector<PromptSegment> & segs,
+        bool & has_images,
+        bool & primed_text,
+        std::string & err) {
+    const JsonVal * msgs = req_json.get("messages");
+    if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
+        err = "Missing or empty 'messages' array";
+        return false;
+    }
+    const std::string effort_str = chat_effort_str(req_json);
 
     auto ensure_text_seg = [&]() -> std::vector<int32_t> & {
         if (segs.empty() || segs.back().is_image) {
@@ -1340,6 +1345,24 @@ static bool build_inkling_chat_segments(
     return true;
 }
 
+static bool build_embedded_chat_segments(
+        const EmbeddedChatTemplate & chat_template,
+        const std::string & body,
+        const JsonVal & request,
+        const BpeTokenizer & bpe,
+        const TokenizerData & tok,
+        std::vector<PromptSegment> & segs,
+        std::string & err) {
+    try {
+        PromptSegment seg;
+        seg.toks = chat_template.render(body, std::stod(chat_effort_str(request)), bpe, tok);
+        segs.push_back(std::move(seg));
+        return true;
+    } catch (const std::exception & e) {
+        err = std::string("Embedded chat template render failed: ") + e.what();
+        return false;
+    }
+}
 
 // ============================================================================
 // Server State & Generation Engine
@@ -1497,8 +1520,10 @@ class InklingServer {
 public:
     InklingServer(InklingEngine & eng, const BpeTokenizer & bpe,
                   SpecDrafter * drafter, VisionEncoder * vision,
-                  const ServerConfig & cfg)
+                  const ServerConfig & cfg,
+                  std::unique_ptr<EmbeddedChatTemplate> chat_template)
         : eng_(eng), bpe_(bpe), drafter_(drafter), vision_(vision), cfg_(cfg),
+          chat_template_(std::move(chat_template)),
           start_time_(std::chrono::steady_clock::now()) {
         for (int c = 0; c < MAX_CONCURRENT_SLOTS; ++c) {
             seg_owner_[c] = -1;
@@ -1517,10 +1542,10 @@ public:
         id_invoke_tool_text_ = bpe_.token_id("<|content_invoke_tool_text|>");
         char buf[384];
         std::snprintf(buf, sizeof(buf),
-                      "Server initialized: model=%s ctx=%d req_max_ctx=%d slots=%d(%d/slot%s) kv=%s sparse_pages=%d mtp=%s(ctx=%d) vision=%s vram=%.2f GiB",
+                      "Server initialized: model=%s ctx=%d req_max_ctx=%d slots=%d(%d/slot%s) kv_global=%s kv_swa=%s sparse_pages=%d mtp=%s(ctx=%d) vision=%s vram=%.2f GiB",
                       cfg_.model_name.c_str(), eng_.max_ctx(), request_max_ctx(), eng_.num_slots(), eng_.slot_ctx(),
                       cfg_.strict_slot_ctx ? ",strict" : ",elastic",
-                      cfg_.kv_type_name.c_str(), cfg_.sparse_pages, drafter_ ? "ON" : "OFF",
+                      cfg_.kv_type_global.c_str(), cfg_.kv_type_swa.c_str(), cfg_.sparse_pages, drafter_ ? "ON" : "OFF",
                       drafter_ ? drafter_->ctx() : 0, vision_ ? "ON" : "OFF", total_vram_gib());
         add_log("INFO", buf);
     }
@@ -1680,7 +1705,10 @@ public:
             }
             oss << "]"
                 << ",\"cur_pos\":" << pos
-                << ",\"kv_type\":" << json_str(cfg_.kv_type_name)
+                << ",\"kv_type\":" << json_str(cfg_.kv_type_global == cfg_.kv_type_swa ? cfg_.kv_type_global : "mixed")
+                << ",\"kv_type_global\":" << json_str(cfg_.kv_type_global)
+                << ",\"kv_type_swa\":" << json_str(cfg_.kv_type_swa)
+                << ",\"chat_renderer\":" << json_str(chat_template_ ? "embedded" : "native")
                 << ",\"sparse_pages\":" << cfg_.sparse_pages
                 << ",\"mtp\":" << (drafter_ ? "true" : "false")
                 << ",\"draft_ctx\":" << (drafter_ ? drafter_->ctx() : 0)
@@ -3783,7 +3811,10 @@ private:
         bool primed_text = false;
         std::string err;
         if (is_chat) {
-            if (!build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, err)) {
+            const bool rendered = chat_template_
+                ? build_embedded_chat_segments(*chat_template_, req.body, j, bpe_, eng_.tokenizer(), segs, err)
+                : build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, err);
+            if (!rendered) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":" + json_str(err) + "}}");
                 return;
@@ -4348,6 +4379,7 @@ private:
     SpecDrafter * drafter_;
     VisionEncoder * vision_;
     ServerConfig cfg_;
+    std::unique_ptr<EmbeddedChatTemplate> chat_template_;
 
     int32_t id_model_            = -1;
     int32_t id_thinking_         = -1;
@@ -4432,7 +4464,17 @@ int run_http_server(
     }
     g_stop_server.store(false);
 
-    InklingServer srv(eng, bpe, drafter, vision, cfg);
+    std::unique_ptr<EmbeddedChatTemplate> chat_template;
+    if (cfg.embedded_chat_template) {
+        try {
+            chat_template = std::make_unique<EmbeddedChatTemplate>(eng.tokenizer().chat_template);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "[serve] Embedded chat template compile failed: %s\n", e.what());
+            return 1;
+        }
+        std::printf("[serve] Using the embedded GGUF text chat template\n");
+    }
+    InklingServer srv(eng, bpe, drafter, vision, cfg, std::move(chat_template));
     std::printf("[serve] warming up HIP graphs & multi-slot batch kernels...\n");
     std::fflush(stdout);
     srv.warmup();
@@ -4481,9 +4523,9 @@ int run_http_server(
                 NIB_VERSION, cfg.host.c_str(), cfg.port);
     std::printf("[nib] Web UI: http://%s:%d/  |  OpenAI API: http://%s:%d/v1/chat/completions\n",
                 cfg.host.c_str(), cfg.port, cfg.host.c_str(), cfg.port);
-    std::printf("[nib] Config: ctx=%d slots=%d(%d/slot, req_max=%d, %s) kv=%s sparse_pages=%d temp=%.2f top_p=%.2f top_k=%d min_p=%.2f mtp=%s vision=%s vram=%.2f GiB\n",
+    std::printf("[nib] Config: ctx=%d slots=%d(%d/slot, req_max=%d, %s) kv_global=%s kv_swa=%s sparse_pages=%d temp=%.2f top_p=%.2f top_k=%d min_p=%.2f mtp=%s vision=%s vram=%.2f GiB\n",
                 eng.max_ctx(), eng.num_slots(), eng.slot_ctx(), req_max, ctx_mode,
-                cfg.kv_type_name.c_str(), cfg.sparse_pages, cfg.default_temperature,
+                cfg.kv_type_global.c_str(), cfg.kv_type_swa.c_str(), cfg.sparse_pages, cfg.default_temperature,
                 cfg.default_top_p, cfg.default_top_k, cfg.default_min_p,
                 drafter ? "ON" : "OFF", vision ? "ON" : "OFF", vram);
     size_t dev_free_b = 0, dev_total_b = 0;
