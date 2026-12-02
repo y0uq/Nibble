@@ -1,3 +1,5 @@
+# Modified by the Nibble project.
+
 cmake_minimum_required(VERSION 3.21)
 project(nib VERSION 0.4.1 LANGUAGES CXX)
 

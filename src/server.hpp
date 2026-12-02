@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #pragma once
 
 #include "bpe_tokenizer.hpp"

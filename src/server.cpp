@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #include "server.hpp"
 #include "chat_template.hpp"
 #include "server_ui.hpp"

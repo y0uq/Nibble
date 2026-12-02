@@ -1,5 +1,7 @@
 # Nibble
 
+> **Modified by the Nibble project.** This README was rewritten for the fork.
+
 Nibble is a fork of [Nib](https://github.com/Chromadera/nib) for serving
 Inkling 2 Mini on AMD GPUs. Its main profile keeps the language model on the
 GPU, encodes images on the CPU, and uses sampled decoding with thinking enabled.
