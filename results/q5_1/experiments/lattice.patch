@@ -1,0 +1,600 @@
+--- a/src/kernels_core.hip
++++ b/src/kernels_core.hip
+@@ -6,6 +6,7 @@
+ #include <cfloat>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+
+ namespace inkling {
+@@ -1612,12 +1613,23 @@
+            ((uint32_t)(q3 & 0xF) << 24);
+ }
+
++static __device__ __forceinline__ float dot4(float4 a, float4 b) {
++    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
++}
++
++static __device__ __forceinline__ float4 affine4(float4 a, float d, float m) {
++    return make_float4(fmaf(a.x, d, m), fmaf(a.y, d, m), fmaf(a.z, d, m), fmaf(a.w, d, m));
++}
++
++#include "q5_lattice_scratch.inc"
++
+ // Quantizes 128 FWHT-rotated floats (4 contiguous floats per lane across Wave32) directly into
+ // Head-major SoA KV. Q4_1 and Q5_1 use unsigned codes and __half2(d, min).
+ // Word-interleaved 4-bit packing (Option C): each uint32_t holds 8 consecutive elements:
+ //   low nibbles of bytes 0..3 = elements 0..3, high nibbles of bytes 0..3 = elements 4..7.
+ static __device__ __forceinline__ void store_kv_quantized(
+-        float4 v, const KVCacheSlot & kv_slot, bool is_v, int h, int idx, int lane) {
++        float4 v, const KVCacheSlot & kv_slot, bool is_v, int h, int idx, int lane,
++        const float * q_in = nullptr, const float * q_clip = nullptr, int q5_mode = 0) {
+     int8_t * dst_qs = is_v ? kv_slot.v_qs : kv_slot.k_qs;
+     __half * dst_d  = is_v ? kv_slot.v_d  : kv_slot.k_d;
+     const size_t head_slot = (size_t)h * (size_t)kv_slot.cap + (size_t)idx;
+@@ -1656,13 +1668,71 @@
+         vmax = fmaxf(vmax, __shfl_xor(vmax, 1, 8));
+
+         const float span = vmax - vmin;
+-        const float d_q  = span * (q5 ? (1.0f / 31.0f) : (1.0f / 15.0f));
++        float d_q  = span * (q5 ? (1.0f / 31.0f) : (1.0f / 15.0f));
+         const float id_q = (span > 0.0f) ? ((float)max_code / span) : 0.0f;
+
+-        const int q0 = min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
+-        const int q1 = min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
+-        const int q2 = min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
+-        const int q3 = min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
++        int q0 = min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
++        int q1 = min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
++        int q2 = min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
++        int q3 = min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
++
++        if (q5 && q5_mode > 0 && (!is_v || q5_mode % 2 == 0 || (q5_mode >= 109 && q5_mode < 127))) {
++            const bool projected_tail = q5_mode >= 183;
++            const bool rich_tail = q5_mode >= 159;
++            const bool bounded_fit = q5_mode >= 135 && !rich_tail;
++            const bool hard_head_fit = q5_mode >= 127 && q5_mode < 135;
++            const bool refine_tail = q5_mode >= 109 && q5_mode < 127;
++            const bool sensitivity_fit = q5_mode >= 93 && q5_mode < 109;
++            const bool robust_start = (q5_mode >= 81 && q5_mode < 93) || rich_tail;
++            const bool gate_fit = (q5_mode >= 65 && q5_mode < 81) ||
++                (robust_start && !rich_tail && (q5_mode - 81) % 4 >= 2) ||
++                (sensitivity_fit && (q5_mode - 93) % 4 >= 2);
++            const bool diag_fit = q5_mode >= 49 && q5_mode < 65;
++            const bool tail_fit = (q5_mode >= 33 && q5_mode < 49) || refine_tail || rich_tail;
++            const bool magnitude_weighted = (q5_mode >= 15 && q5_mode < 29) ||
++                (tail_fit && (q5_mode - 33) % 4 >= 2) || diag_fit ||
++                (gate_fit && (q5_mode - 65) % 4 >= 2) || robust_start || sensitivity_fit || refine_tail;
++            const float strength = projected_tail ? ldexpf(1.0f, (q5_mode - 183) / 6)
++                : rich_tail ? ldexpf(1.0f, (q5_mode - 159) / 6)
++                : refine_tail ? ldexpf(1.0f, (q5_mode - 109) / 6 + 1)
++                : sensitivity_fit ? ldexpf(1.0f, (q5_mode - 93) / 4 - 1)
++                : robust_start ? ldexpf(1.0f, (q5_mode - 81) / 4)
++                : gate_fit ? ldexpf(1.0f, (q5_mode - 65) / 4 - 1)
++                : diag_fit ? ((q5_mode - 49) % 4 < 2 ? 1.0f : 4.0f)
++                : tail_fit ? ldexpf(1.0f, (q5_mode - 33) / 4 - 1)
++                : magnitude_weighted ? ldexpf(1.0f, (q5_mode - 15) / 2 - 2)
++                : q5_mode < 3 ? 0.0f : q5_mode < 5 ? 1.0f : 4.0f;
++            const bool converged_head_fit = (q5_mode >= 29 && q5_mode < 33) || hard_head_fit;
++            const bool head_fit = (q5_mode >= 9 && q5_mode < 15) || converged_head_fit;
++            const float head_strength = hard_head_fit ? ldexpf(1.0f, 6 + (q5_mode - 127) / 2 * 2)
++                : q5_mode < 11 ? 4.0f : q5_mode < 13 ? 1.0f
++                : q5_mode < 29 ? 16.0f : q5_mode < 31 ? 1.0f / 0.075f : 20.0f;
++            const int tail_index = (q5_mode - 109) % 6;
++            const float tail_weight = projected_tail ? 0.0f
++                : rich_tail ? ldexpf(1.0f, ((q5_mode - 159) % 6) / 2)
++                : refine_tail ? (tail_index < 3 ? tail_index + 1 : tail_index + 2)
++                : tail_fit ? 4.0f : 0.0f;
++            const Q5Block initial = {make_float4(q0, q1, q2, q3), half_grid(d_q), half_grid(vmin)};
++            const Q5Block b = bounded_fit
++                ? q5_fit_bounded_metadata(v, initial, is_v ? nullptr : q_in, q_clip, h, lane,
++                                          ldexpf(1.0f, 2 * ((q5_mode - 135) / 8 - 1)),
++                                          ldexpf(1.0f, ((q5_mode - 135) / 2) % 4 - 3))
++                : head_fit && !is_v && q_in != nullptr
++                ? search_q5_head(v, initial, q_in, q_clip, h, lane, head_strength, converged_head_fit ? 24 : 3)
++                : search_q5_lattice(v, vmin, vmax, is_v ? nullptr : q_in, q_clip, h, lane,
++                                    strength, robust_start ? 12
++                                    : (tail_fit || magnitude_weighted || gate_fit || hard_head_fit || q5_mode < 7 ? 6 : 3),
++                                    magnitude_weighted, tail_weight, tail_fit,
++                                    diag_fit ? ldexpf(1.0f, (q5_mode - 49) / 4 - 2) : 0.0f, gate_fit,
++                                    sensitivity_fit, (sensitivity_fit || hard_head_fit || projected_tail) && is_v,
++                                    projected_tail ? ldexpf(1.0f, ((q5_mode - 183) % 6) / 2) : 0.0f);
++            d_q = b.d;
++            vmin = b.m;
++            q0 = (int)b.code.x;
++            q1 = (int)b.code.y;
++            q2 = (int)b.code.z;
++            q3 = (int)b.code.w;
++        }
+
+         int8_t * row = dst_qs + head_slot * (q5 ? KV_Q5_1_QS_BYTES : HEAD_DIM / 2);
+         const uint32_t lo4 = pack_u4x4_lo(q0, q1, q2, q3);
+@@ -1841,10 +1911,12 @@
+ static __global__ void sconv_kv_dual_prefill_kernel(
+         const float * __restrict__ k_raw, int k_stride, const float * __restrict__ k_conv_w, const float * __restrict__ k_dyn, int k_dyn_stride,
+         const float * __restrict__ v_raw, int v_stride, const float * __restrict__ v_conv_w, const float * __restrict__ v_dyn, int v_dyn_stride,
++        const float * __restrict__ q_in, int q_stride, const float * __restrict__ q_clip_w,
+         float       * __restrict__ sconv_hist_kv,
+         KVCacheSlot                kv_slot,
+         int                        n_tokens,
+-        int                        pos_start) {
++        int                        pos_start,
++        int                        q5_mode) {
+     const int  h     = blockIdx.x; // 0..7
+     const bool is_v  = (blockIdx.y != 0);
+     const int  t_blk = blockIdx.z;
+@@ -1931,7 +2003,7 @@
+         const int32_t pos = pos_start + t;
+         const int32_t idx = kv_slot.is_swa ? (pos % kv_slot.cap) : pos;
+
+-        store_kv_quantized(v, kv_slot, is_v, h, idx, lane);
++        store_kv_quantized(v, kv_slot, is_v, h, idx, lane, q_in + (size_t)t * q_stride, q_clip_w, q5_mode);
+         if (!is_v && h == 0 && lane == 0) {
+             kv_slot.k_pos[idx] = pos;
+         }
+@@ -2232,7 +2304,8 @@
+         float          * __restrict__ q_out,
+         float          * __restrict__ rel_table_out,
+         bool                          apply_tau,
+-        const StepMeta * __restrict__ d_meta) {
++        const StepMeta * __restrict__ d_meta,
++        int q5_mode) {
+     const int bid = blockIdx.x;
+     const int tid = threadIdx.x;
+
+@@ -2319,7 +2392,7 @@
+             ? (kv_slot.is_swa ? d_meta->kv_write_swa : d_meta->kv_write_global)
+             : 0;
+
+-        store_kv_quantized(v, kv_slot, is_v, h, idx, lane);
++        store_kv_quantized(v, kv_slot, is_v, h, idx, lane, q_in, q_clip_w, q5_mode);
+         if (!is_v && h == 0 && lane == 0) {
+             kv_slot.k_pos[idx] = pos;
+         }
+@@ -3982,6 +4055,11 @@
+     }
+ }
+
++static int q5_search_mode(KVCacheSlot kv_slot) {
++    const char * mode = std::getenv("NIB_DIAG_Q5_SEARCH");
++    return kv_slot.kv_type == KV_Q5_1 && mode != nullptr ? std::atoi(mode) : 0;
++}
++
+ void launch_qkvr_prep_prefill(
+         const float * q_in, int q_stride, const float * q_clip_w,
+         const float * r_in, int r_stride, const float * r_clip_w, const float * rel_bias_w,
+@@ -4005,7 +4083,8 @@
+         dim3(N_HEAD_KV, 2, n_tchunks), dim3(32), 0, stream,
+         k_raw, k_stride, k_conv_w, k_dyn, k_dyn_stride,
+         v_raw, v_stride, v_conv_w, v_dyn, v_dyn_stride,
+-        sconv_hist_kv, kv_slot, n_tokens, pos_start);
++        q_in, q_stride, q_clip_w,
++        sconv_hist_kv, kv_slot, n_tokens, pos_start, q5_search_mode(kv_slot));
+
+     // 2. Q prep + 4x-vectorized R prep & reltable
+     launch_q_r_prep_and_reltable(
+@@ -4032,7 +4111,7 @@
+         dim3(72), dim3(128), 0, stream,
+         q_in, q_clip_w, r_in, r_clip_w, rel_bias_w,
+         k_raw, k_conv_w, k_dyn, v_raw, v_conv_w, v_dyn,
+-        sconv_hist_kv, kv_slot, q_out, rel_table_out, apply_tau, d_meta);
++        sconv_hist_kv, kv_slot, q_out, rel_table_out, apply_tau, d_meta, q5_search_mode(kv_slot));
+ }
+
+ void launch_sconv_post_res(
+--- /dev/null
++++ b/src/q5_lattice_scratch.inc
+@@ -0,0 +1,412 @@
++// Scratch Q5_1 encoder: search affine lattices using a reconstruction and
++// inner-product objective. Cache coordinates and stored metadata are unchanged.
++
++static __device__ __forceinline__ float4 quantize_q5(float4 x, float d, float m) {
++    const float inv_d = d > 0.0f ? 1.0f / d : 0.0f;
++    return make_float4(
++        min(31, max(0, __float2int_rn((x.x - m) * inv_d))),
++        min(31, max(0, __float2int_rn((x.y - m) * inv_d))),
++        min(31, max(0, __float2int_rn((x.z - m) * inv_d))),
++        min(31, max(0, __float2int_rn((x.w - m) * inv_d))));
++}
++
++struct Q5Block {
++    float4 code;
++    float d, m;
++};
++
++static __device__ __forceinline__ float half_grid(float x) {
++    return __half2float(__float2half(x));
++}
++
++static __device__ __forceinline__ float4 q5_residual(float4 x, Q5Block b) {
++    const float4 y = affine4(b.code, b.d, b.m);
++    return make_float4(y.x - x.x, y.y - x.y, y.z - x.z, y.w - x.w);
++}
++
++static __device__ __forceinline__ float4 mul4(float4 x, float4 y) {
++    return make_float4(x.x * y.x, x.y * y.y, x.z * y.z, x.w * y.w);
++}
++
++static __device__ __forceinline__ float q5_residual_loss(
++        float4 e, float4 weight, const float4 q[3], float tail_penalty, float projection_tail) {
++    float loss = warp_reduce_sum<8>(dot4(e, mul4(weight, e)));
++    if (tail_penalty > 0.0f) {
++        const float edge = warp_reduce_max<8>(fmaxf(fmaxf(fabsf(e.x), fabsf(e.y)), fmaxf(fabsf(e.z), fabsf(e.w))));
++        loss = fmaf(tail_penalty, edge * edge, loss);
++    }
++    float worst_projection = 0.0f;
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const float de = warp_reduce_sum<8>(dot4(q[j], e));
++        loss = fmaf(de, de, loss);
++        worst_projection = fmaxf(worst_projection, fabsf(de));
++    }
++    return fmaf(projection_tail, worst_projection * worst_projection, loss);
++}
++
++static __device__ __forceinline__ float q5_block_loss(
++        float4 x, Q5Block b, float4 weight, const float4 q[3], float tail_penalty, bool model_half_rounding, float projection_tail) {
++    const float wide = q5_residual_loss(q5_residual(x, b), weight, q, tail_penalty, projection_tail);
++    if (!model_half_rounding) return wide;
++    const float4 y = affine4(b.code, b.d, b.m);
++    const float4 half_residual = make_float4(
++        half_grid(y.x) - half_grid(x.x), half_grid(y.y) - half_grid(x.y),
++        half_grid(y.z) - half_grid(x.z), half_grid(y.w) - half_grid(x.w));
++    return 0.5f * (wide + q5_residual_loss(half_residual, weight, q, tail_penalty, projection_tail));
++}
++
++static __device__ __forceinline__ Q5Block q5_refit_metadata(float4 x, Q5Block b, float4 weight, const float4 q[3]) {
++    const float4 one = make_float4(1, 1, 1, 1);
++    float ss = warp_reduce_sum<8>(dot4(weight, one));
++    const float c_mean = warp_reduce_sum<8>(dot4(b.code, weight)) / ss;
++    const float4 c = affine4(b.code, 1.0f, -c_mean);
++    float cc = warp_reduce_sum<8>(dot4(c, mul4(weight, c)));
++    float sc = 0.0f;
++    float cx = warp_reduce_sum<8>(dot4(c, mul4(weight, x)));
++    float sx = warp_reduce_sum<8>(dot4(x, weight));
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const float cq = warp_reduce_sum<8>(dot4(q[j], c));
++        const float sq = warp_reduce_sum<8>(dot4(q[j], one));
++        const float xq = warp_reduce_sum<8>(dot4(q[j], x));
++        cc = fmaf(cq, cq, cc);
++        sc = fmaf(cq, sq, sc);
++        ss = fmaf(sq, sq, ss);
++        cx = fmaf(cq, xq, cx);
++        sx = fmaf(sq, xq, sx);
++    }
++    const float det = fmaf(cc, ss, -sc * sc);
++    b.d = half_grid(det > 0.0f ? fmaxf(0.0f, (cx * ss - sx * sc) / det) : 0.0f);
++    b.m = half_grid((sx - b.d * sc) / ss - b.d * c_mean);
++    return b;
++}
++
++static __device__ __forceinline__ float4 q5_direction(float4 e, float4 weight, const float4 q[3]) {
++    float4 result = mul4(weight, e);
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const float dot = warp_reduce_sum<8>(dot4(q[j], e));
++        result.x = fmaf(dot, q[j].x, result.x);
++        result.y = fmaf(dot, q[j].y, result.y);
++        result.z = fmaf(dot, q[j].z, result.z);
++        result.w = fmaf(dot, q[j].w, result.w);
++    }
++    return result;
++}
++
++static __device__ __forceinline__ Q5Block q5_refit_codes(
++        float4 x, Q5Block b, float4 weight, float4 curvature, const float4 q[3]) {
++    const float4 e = q5_residual(x, b);
++    const float4 g = q5_direction(e, weight, q);
++    const float inv_d = b.d > 0.0f ? 1.0f / b.d : 0.0f;
++    b.code = make_float4(
++        min(31, max(0, __float2int_rn(b.code.x - (g.x * curvature.x) * inv_d))),
++        min(31, max(0, __float2int_rn(b.code.y - (g.y * curvature.y) * inv_d))),
++        min(31, max(0, __float2int_rn(b.code.z - (g.z * curvature.z) * inv_d))),
++        min(31, max(0, __float2int_rn(b.code.w - (g.w * curvature.w) * inv_d))));
++    return b;
++}
++
++static __device__ __forceinline__ Q5Block q5_keep_better(
++        float4 x, Q5Block old, Q5Block proposed, float4 weight, const float4 q[3], float & loss,
++        float tail_penalty, bool model_half_rounding, float projection_tail) {
++    const float candidate = q5_block_loss(x, proposed, weight, q, tail_penalty, model_half_rounding, projection_tail);
++    if (candidate < loss) {
++        loss = candidate;
++        return proposed;
++    }
++    return old;
++}
++
++static __device__ __forceinline__ void q5_query_directions(
++        float4 q[3], const float * q_in, const float * q_clip, int h, int lane,
++        float strength, bool weight_by_magnitude, bool weight_by_gate, float4 x, bool weight_by_sensitivity) {
++    float norm2[3];
++    float weight[3];
++    float total_weight = 0.0f;
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const int base = (h * 3 + j) * HEAD_DIM + lane * 4;
++        q[j] = *reinterpret_cast<const float4 *>(q_in + base);
++        if (q_clip != nullptr) {
++            const float4 gain = *reinterpret_cast<const float4 *>(q_clip + base);
++            q[j] = make_float4(q[j].x * gain.x, q[j].y * gain.y, q[j].z * gain.z, q[j].w * gain.w);
++        }
++        wave32_fwht_128_float4(q[j], lane);
++        norm2[j] = warp_reduce_sum<WARP_SIZE>(dot4(q[j], q[j]));
++        weight[j] = weight_by_magnitude ? fminf(norm2[j] / HEAD_DIM, QK_CLIP * QK_CLIP) : 1.0f;
++        if (weight_by_gate) {
++            // Joint projection places the raw value-output gate after Q.
++            const float4 gate = *reinterpret_cast<const float4 *>(q_in + N_Q + base);
++            const float4 gain = make_float4(1.0f / (1.0f + expf(-gate.x)), 1.0f / (1.0f + expf(-gate.y)),
++                                             1.0f / (1.0f + expf(-gate.z)), 1.0f / (1.0f + expf(-gate.w)));
++            weight[j] *= warp_reduce_sum<WARP_SIZE>(dot4(gain, gain)) / HEAD_DIM;
++        }
++        if (weight_by_sensitivity) {
++            const float q_norm = sqrtf(norm2[j] / HEAD_DIM);
++            const float dot_scale = (1.0f / HEAD_DIM) * fminf(1.0f, QK_CLIP / fmaxf(q_norm, 1e-10f));
++            const float self_score = warp_reduce_sum<WARP_SIZE>(dot4(q[j], x)) * dot_scale;
++            const float sink = q_in[2 * N_Q + N_HEAD * N_REL + h * 3 + j];
++            const float exp_distance = expf(-fabsf(self_score - sink));
++            const float denom = 1.0f + exp_distance;
++            // Sensitivity of self attention in the presence of the learned sink.
++            weight[j] *= exp_distance / (denom * denom);
++        }
++        total_weight += weight[j];
++    }
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const float scale = sqrtf(strength * weight[j] / fmaxf(total_weight * norm2[j], 1e-20f));
++        q[j] = affine4(q[j], scale, 0.0f);
++    }
++}
++
++static __device__ __forceinline__ Q5Block search_q5_lattice(
++        float4 x, float lo, float hi, const float * q_in, const float * q_clip,
++        int h, int lane, float query_strength, int search_steps, bool weight_by_magnitude,
++        float tail_penalty, bool model_half_rounding, float diagonal_strength, bool weight_by_gate, bool weight_by_sensitivity, bool preserve_norm, float projection_tail) {
++    const float4 zero = make_float4(0, 0, 0, 0);
++    float4 q[3] = {zero, zero, zero};
++    float4 weight = make_float4(1, 1, 1, 1);
++    float4 curvature = weight;
++    if (q_in != nullptr && query_strength > 0.0f) {
++        q5_query_directions(q, q_in, q_clip, h, lane, query_strength, weight_by_magnitude, weight_by_gate, x, weight_by_sensitivity);
++        if (diagonal_strength > 0.0f) {
++            const float scale = diagonal_strength * HEAD_DIM / query_strength;
++            #pragma unroll
++            for (int j = 0; j < 3; ++j) {
++                weight.x = fmaf(scale, q[j].x * q[j].x, weight.x);
++                weight.y = fmaf(scale, q[j].y * q[j].y, weight.y);
++                weight.z = fmaf(scale, q[j].z * q[j].z, weight.z);
++                weight.w = fmaf(scale, q[j].w * q[j].w, weight.w);
++            }
++        }
++        curvature = weight;
++        #pragma unroll
++        for (int j = 0; j < 3; ++j) {
++            const float l1 = warp_reduce_sum<8>(fabsf(q[j].x) + fabsf(q[j].y) + fabsf(q[j].z) + fabsf(q[j].w));
++            curvature.x = fmaf(l1, fabsf(q[j].x), curvature.x);
++            curvature.y = fmaf(l1, fabsf(q[j].y), curvature.y);
++            curvature.z = fmaf(l1, fabsf(q[j].z), curvature.z);
++            curvature.w = fmaf(l1, fabsf(q[j].w), curvature.w);
++        }
++    }
++    if (preserve_norm) {
++        const float norm = warp_reduce_sum<WARP_SIZE>(dot4(x, x));
++        q[0] = affine4(x, rsqrtf(fmaxf(norm, 1e-15f)), 0.0f);
++        const float l1 = warp_reduce_sum<8>(fabsf(q[0].x) + fabsf(q[0].y) + fabsf(q[0].z) + fabsf(q[0].w));
++        curvature.x = fmaf(l1, fabsf(q[0].x), curvature.x);
++        curvature.y = fmaf(l1, fabsf(q[0].y), curvature.y);
++        curvature.z = fmaf(l1, fabsf(q[0].z), curvature.z);
++        curvature.w = fmaf(l1, fabsf(q[0].w), curvature.w);
++    }
++    curvature = make_float4(1.0f / curvature.x, 1.0f / curvature.y, 1.0f / curvature.z, 1.0f / curvature.w);
++    float low2 = lo;
++    float high2 = hi;
++    float mean = 0.0f;
++    float deviation = 0.0f;
++    if (search_steps > 6) {
++        low2 = warp_reduce_max<8>(fmaxf(fmaxf(x.x == hi ? -INFINITY : x.x, x.y == hi ? -INFINITY : x.y),
++                                     fmaxf(x.z == hi ? -INFINITY : x.z, x.w == hi ? -INFINITY : x.w)));
++        high2 = warp_reduce_max<8>(fmaxf(fmaxf(x.x == lo ? -INFINITY : -x.x, x.y == lo ? -INFINITY : -x.y),
++                                      fmaxf(x.z == lo ? -INFINITY : -x.z, x.w == lo ? -INFINITY : -x.w)));
++        const float second_high = fmaxf(lo, low2);
++        low2 = fminf(hi, -high2);
++        high2 = second_high;
++        mean = warp_reduce_sum<8>((x.x + x.y) + (x.z + x.w)) * (1.0f / 32.0f);
++        const float square_mean = warp_reduce_sum<8>(dot4(x, x)) * (1.0f / 32.0f);
++        deviation = sqrtf(fmaxf(0.0f, square_mean - mean * mean));
++    }
++    Q5Block best{};
++    float best_loss = INFINITY;
++    // Probe the min/max lattice, setbacks at either endpoint, symmetric
++    // zero-preserving codes, and range expansion. Then jointly refine each.
++    for (int seed = 0; seed < search_steps; ++seed) {
++        const float span = hi - lo;
++        const float divisor = seed == 0 ? 31.0f : seed == 1 ? 32.0f : seed == 2 ? 32.0f : seed == 3 ? 30.0f : 33.0f;
++        const float phase = seed == 1 ? 0.0f : seed == 2 ? 1.0f : seed == 3 ? -0.5f : seed == 4 ? 1.0f : 0.0f;
++        Q5Block current{};
++        const float low = seed == 6 || seed == 8 ? low2
++            : seed == 9 ? mean - 3.0f * deviation
++            : seed == 10 ? mean - 2.5f * deviation
++            : seed == 11 ? mean - 3.5f * deviation : lo;
++        const float high = seed == 7 || seed == 8 ? high2
++            : seed == 9 ? mean + 3.0f * deviation
++            : seed == 10 ? mean + 2.5f * deviation
++            : seed == 11 ? mean + 3.5f * deviation : hi;
++        current.d = half_grid(seed == 5 ? fmaxf(fabsf(lo) / 16.0f, fabsf(hi) / 15.0f)
++            : seed <= 4 ? span / divisor : fmaxf(0.0f, high - low) / 31.0f);
++        current.m = half_grid(seed == 5 ? -16.0f * current.d : low + phase * current.d);
++        current.code = quantize_q5(x, current.d, current.m);
++        float loss = q5_block_loss(x, current, weight, q, tail_penalty, model_half_rounding, projection_tail);
++        #pragma unroll
++        for (int iteration = 0; iteration < 2; ++iteration) {
++            current = q5_keep_better(x, current, q5_refit_metadata(x, current, weight, q), weight, q, loss, tail_penalty, model_half_rounding, projection_tail);
++            current = q5_keep_better(x, current, q5_refit_codes(x, current, weight, curvature, q), weight, q, loss, tail_penalty, model_half_rounding, projection_tail);
++        }
++        current = q5_keep_better(x, current, q5_refit_metadata(x, current, weight, q), weight, q, loss, tail_penalty, model_half_rounding, projection_tail);
++        if (loss < best_loss) {
++            best = current;
++            best_loss = loss;
++        }
++    }
++    return best;
++}
++
++// Fit fixed codes by penalizing scalar error and the error in the three
++// same-token query dot products across all four blocks of the key head.
++static __device__ __forceinline__ void q5_refit_head_metadata(
++        float4 x, float4 code, const float4 directions[3], float & d, float & m) {
++    static_assert(N_HEAD / N_HEAD_KV == 3);
++    constexpr float inv_sqrt_block = 0.1767766952966369f;
++    const float4 one = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
++    const float c_mean = warp_reduce_sum<8>(dot4(code, one)) * (1.0f / 32);
++    const float x_mean = warp_reduce_sum<8>(dot4(x, one)) * (1.0f / 32);
++    float4 c_basis = affine4(code, 1.0f, -c_mean);
++    const float norm = sqrtf(warp_reduce_sum<8>(dot4(c_basis, c_basis)));
++    c_basis = affine4(c_basis, norm > 0.0f ? 1.0f / norm : 0.0f, 0.0f);
++    const float x_step = warp_reduce_sum<8>(dot4(c_basis, x));
++    const float4 err = make_float4(
++        x.x - fmaf(c_basis.x, x_step, x_mean), x.y - fmaf(c_basis.y, x_step, x_mean),
++        x.z - fmaf(c_basis.z, x_step, x_mean), x.w - fmaf(c_basis.w, x_step, x_mean));
++
++    float pd[3], pm[3], r[3];
++    #pragma unroll
++    for (int g = 0; g < 3; ++g) {
++        const float4 q = directions[g];
++        pd[g] = warp_reduce_sum<8>(dot4(q, c_basis));
++        pm[g] = warp_reduce_sum<8>(dot4(q, one)) * inv_sqrt_block;
++        r[g] = warp_reduce_sum<WARP_SIZE>(dot4(q, err));
++    }
++
++    // The normal equations are a rank-three update to the ordinary
++    // least-squares solution. Solve the symmetric positive definite 3x3 system.
++    float g00 = 1.0f + warp_reduce_sum<WARP_SIZE>((pd[0] * pd[0] + pm[0] * pm[0]) * 0.125f);
++    float g01 = warp_reduce_sum<WARP_SIZE>((pd[0] * pd[1] + pm[0] * pm[1]) * 0.125f);
++    float g02 = warp_reduce_sum<WARP_SIZE>((pd[0] * pd[2] + pm[0] * pm[2]) * 0.125f);
++    float g11 = 1.0f + warp_reduce_sum<WARP_SIZE>((pd[1] * pd[1] + pm[1] * pm[1]) * 0.125f);
++    float g12 = warp_reduce_sum<WARP_SIZE>((pd[1] * pd[2] + pm[1] * pm[2]) * 0.125f);
++    float g22 = 1.0f + warp_reduce_sum<WARP_SIZE>((pd[2] * pd[2] + pm[2] * pm[2]) * 0.125f);
++    const float c10 = g01 / g00;
++    const float c20 = g02 / g00;
++    g11 -= c10 * g01;
++    g12 -= c10 * g02;
++    g22 -= c20 * g02;
++    r[1] -= c10 * r[0];
++    r[2] -= c20 * r[0];
++    const float c21 = g12 / g11;
++    const float u2 = (r[2] - c21 * r[1]) / (g22 - c21 * g12);
++    const float u1 = (r[1] - g12 * u2) / g11;
++    const float u0 = (r[0] - g01 * u1 - g02 * u2) / g00;
++
++    const float step = x_step + pd[0] * u0 + pd[1] * u1 + pd[2] * u2;
++    d = norm > 0.0f ? fmaxf(0.0f, step / norm) : 0.0f;
++    m = x_mean + inv_sqrt_block * (pm[0] * u0 + pm[1] * u1 + pm[2] * u2) - d * c_mean;
++}
++
++static __device__ __forceinline__ float q5_head_loss(float4 x, Q5Block b, const float4 q[3]) {
++    const float4 e = q5_residual(x, b);
++    float loss = warp_reduce_sum<WARP_SIZE>(dot4(e, e));
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const float v = warp_reduce_sum<WARP_SIZE>(dot4(q[j], e));
++        loss = fmaf(v, v, loss);
++    }
++    return loss;
++}
++
++static __device__ __forceinline__ Q5Block q5_code_sweep(
++        float4 x, Q5Block b, const float4 q[3], int lane) {
++    const float4 e = q5_residual(x, b);
++    float r[3];
++    float u[3][4];
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        r[j] = warp_reduce_sum<WARP_SIZE>(dot4(q[j], e));
++        u[j][0] = q[j].x;
++        u[j][1] = q[j].y;
++        u[j][2] = q[j].z;
++        u[j][3] = q[j].w;
++    }
++    const float inv_d = b.d > 0.0f ? 1.0f / b.d : 0.0f;
++    const float residual[4] = {e.x, e.y, e.z, e.w};
++    float code[4] = {b.code.x, b.code.y, b.code.z, b.code.w};
++    float curvature[4];
++    #pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        curvature[c] = inv_d / (1.0f + u[0][c] * u[0][c] + u[1][c] * u[1][c] + u[2][c] * u[2][c]);
++    }
++    #pragma unroll 1
++    for (int owner = 0; owner < WARP_SIZE; ++owner) {
++        #pragma unroll
++        for (int c = 0; c < 4; ++c) {
++            const float g = residual[c] + r[0] * u[0][c] + r[1] * u[1][c] + r[2] * u[2][c];
++            const float next = (float)min(31, max(0, __float2int_rn(code[c] - g * curvature[c])));
++            const float delta = (next - code[c]) * b.d;
++            if (lane == owner) code[c] = next;
++            #pragma unroll
++            for (int j = 0; j < 3; ++j) {
++                r[j] += __shfl(delta * u[j][c], owner, WARP_SIZE);
++            }
++        }
++    }
++    b.code = make_float4(code[0], code[1], code[2], code[3]);
++    return b;
++}
++
++static __device__ __forceinline__ Q5Block search_q5_head(
++        float4 x, Q5Block b, const float * q_in, const float * q_clip,
++        int h, int lane, float strength, int sweeps) {
++    float4 q[3];
++    #pragma unroll
++    for (int j = 0; j < 3; ++j) {
++        const int base = (h * 3 + j) * HEAD_DIM + lane * 4;
++        q[j] = *reinterpret_cast<const float4 *>(q_in + base);
++        if (q_clip != nullptr) {
++            const float4 gain = *reinterpret_cast<const float4 *>(q_clip + base);
++            q[j] = make_float4(q[j].x * gain.x, q[j].y * gain.y, q[j].z * gain.z, q[j].w * gain.w);
++        }
++        wave32_fwht_128_float4(q[j], lane);
++        const float norm2 = warp_reduce_sum<WARP_SIZE>(dot4(q[j], q[j]));
++        q[j] = affine4(q[j], sqrtf(strength / (3.0f * fmaxf(norm2, 1e-20f))), 0.0f);
++    }
++
++    for (int sweep = 0; sweep < sweeps; ++sweep) {
++        Q5Block b_fit = b;
++        q5_refit_head_metadata(x, b_fit.code, q, b_fit.d, b_fit.m);
++        b_fit.d = half_grid(b_fit.d);
++        b_fit.m = half_grid(b_fit.m);
++        if (q5_head_loss(x, b_fit, q) < q5_head_loss(x, b, q)) b = b_fit;
++        const Q5Block refined = q5_code_sweep(x, b, q, lane);
++        const bool unchanged = b.code.x == refined.code.x && b.code.y == refined.code.y &&
++            b.code.z == refined.code.z && b.code.w == refined.code.w;
++        b = refined;
++        if (__all(unchanged)) break;
++    }
++    return b;
++}
++
++// Strongly bound the displacement of the entire reconstructed range
++// while improving fit for the existing five-bit codes.
++static __device__ __forceinline__ Q5Block q5_fit_bounded_metadata(
++        float4 x, Q5Block original, const float * q_in, const float * q_clip,
++        int h, int lane, float strength, float endpoint_limit) {
++    const float4 zero = make_float4(0, 0, 0, 0);
++    float4 q[3] = {zero, zero, zero};
++    if (q_in != nullptr) {
++        q5_query_directions(q, q_in, q_clip, h, lane, strength, false, false, x, false);
++    }
++    const Q5Block fitted = q5_refit_metadata(x, original, make_float4(1, 1, 1, 1), q);
++    const float dm = fitted.m - original.m;
++    const float dd = fitted.d - original.d;
++    const float movement = fmaxf(fabsf(dm), fabsf(fmaf(31.0f, dd, dm)));
++    const float fraction = movement > 0.0f
++        ? fminf(1.0f, endpoint_limit * original.d / movement) : 1.0f;
++    const Q5Block bounded = {
++        original.code,
++        half_grid(fmaf(fraction, dd, original.d)),
++        half_grid(fmaf(fraction, dm, original.m)),
++    };
++    return bounded;
++}

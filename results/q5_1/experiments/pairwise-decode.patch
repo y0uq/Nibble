@@ -1,0 +1,151 @@
+--- a/src/kernels_fa_relbias.hip
++++ b/src/kernels_fa_relbias.hip
+@@ -68,6 +68,24 @@
+         codes |= ((((high >> (4 * half)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4;
+     }
+     u4x4_to_h2x2<KV_FMT == KV_Q4_0, KV_FMT == KV_Q5_1 ? 0x1Fu : 0xFu>(codes, h01, h23);
++}
++
++template <int KV_FMT>
++static __device__ __forceinline__ float4 decode_codes_f32(__half2 a, __half2 b, __half2 params) {
++    float4 x = make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
++    if constexpr (KV_FMT == KV_Q5_1) {
++        const float d = __low2float(params);
++        const float m = __high2float(params);
++        x = make_float4(fmaf(x.x, d, m), fmaf(x.y, d, m), fmaf(x.z, d, m), fmaf(x.w, d, m));
++    }
++    return x;
++}
++
++static __device__ __forceinline__ void decode_accumulate_v(float * out, float4 v, float weight) {
++    out[0] = fmaf(v.x, weight, out[0]);
++    out[1] = fmaf(v.y, weight, out[1]);
++    out[2] = fmaf(v.z, weight, out[2]);
++    out[3] = fmaf(v.w, weight, out[3]);
+ }
+
+ static __device__ __forceinline__ void wave32_fa_fwht128_4(
+@@ -289,6 +307,7 @@
+
+                 // 1. K dot product (fast v_perm -> fp16 + v_fma_mix_f32)
+                 float sc_k[GQA] = {0.0f, 0.0f, 0.0f};
++                float sc_k_hi[GQA] = {0.0f, 0.0f, 0.0f};
+                 if constexpr (KV_FMT == KV_Q8_0) {
+                     const uint32_t ku[8] = { u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3] };
+                     #pragma unroll
+@@ -310,28 +329,32 @@
+                     for (int i = 0; i < 4; ++i) {
+                         __half2 kh01, kh23;
+                         unpack_nibbles<KV_FMT>(ku[i], 0, k_high >> (8 * i), kh01, kh23);
++                        const float4 k0 = decode_codes_f32<KV_FMT>(kh01, kh23, dm_kh);
+                         #pragma unroll
+                         for (int g = 0; g < GQA; ++g) {
+                             const float4 qv0 = smem.q.q4[g][q4_off + 2 * i + 0];
+-                            sc_k[g] = fmaf(__low2float(kh01),  qv0.x, sc_k[g]);
+-                            sc_k[g] = fmaf(__high2float(kh01), qv0.y, sc_k[g]);
+-                            sc_k[g] = fmaf(__low2float(kh23),  qv0.z, sc_k[g]);
+-                            sc_k[g] = fmaf(__high2float(kh23), qv0.w, sc_k[g]);
++                            float & acc = (KV_FMT == KV_Q5_1 && i >= 2) ? sc_k_hi[g] : sc_k[g];
++                            acc = fmaf(k0.x, qv0.x, acc);
++                            acc = fmaf(k0.y, qv0.y, acc);
++                            acc = fmaf(k0.z, qv0.z, acc);
++                            acc = fmaf(k0.w, qv0.w, acc);
+                         }
+                         unpack_nibbles<KV_FMT>(ku[i], 1, k_high >> (8 * i), kh01, kh23);
++                        const float4 k1 = decode_codes_f32<KV_FMT>(kh01, kh23, dm_kh);
+                         #pragma unroll
+                         for (int g = 0; g < GQA; ++g) {
+                             const float4 qv1 = smem.q.q4[g][q4_off + 2 * i + 1];
+-                            sc_k[g] = fmaf(__low2float(kh01),  qv1.x, sc_k[g]);
+-                            sc_k[g] = fmaf(__high2float(kh01), qv1.y, sc_k[g]);
+-                            sc_k[g] = fmaf(__low2float(kh23),  qv1.z, sc_k[g]);
+-                            sc_k[g] = fmaf(__high2float(kh23), qv1.w, sc_k[g]);
++                            float & acc = (KV_FMT == KV_Q5_1 && i >= 2) ? sc_k_hi[g] : sc_k[g];
++                            acc = fmaf(k1.x, qv1.x, acc);
++                            acc = fmaf(k1.y, qv1.y, acc);
++                            acc = fmaf(k1.z, qv1.z, acc);
++                            acc = fmaf(k1.w, qv1.w, acc);
+                         }
+                     }
+                 }
+                 #pragma unroll
+                 for (int g = 0; g < GQA; ++g) {
+-                    float p = (KV_AFFINE<KV_FMT>)
++                    float p = KV_FMT == KV_Q5_1 ? (sc_k[g] + sc_k_hi[g]) : (KV_AFFINE<KV_FMT>)
+                         ? fmaf(sc_k[g], __low2float(dm_kh), __high2float(dm_kh) * smem.q.q_sum[g][blk])
+                         : (sc_k[g] * __half2float(d_kh));
+                     p += __shfl_xor(p, 1, 32);
+@@ -430,6 +453,10 @@
+                                 #pragma unroll
+                                 for (int g = 0; g < GQA; ++g) {
+                                     const float wg   = __shfl(w_k[g], kk * 4, 32);
++                                    if constexpr (KV_FMT == KV_Q5_1) {
++                                        decode_accumulate_v(o_reg[g], decode_codes_f32<KV_FMT>(vh01, vh23, dm_v), wg);
++                                        continue;
++                                    }
+                                     const float w_dv = wg * __low2float(dm_v);
+                                     const float w_mv = wg * __high2float(dm_v);
+                                     o_reg[g][0] = fmaf(__low2float(vh01),  w_dv, o_reg[g][0] + w_mv);
+@@ -454,6 +481,7 @@
+             } else {
+                 // Partial/boundary tile path
+                 float sc_k[GQA] = {0.0f, 0.0f, 0.0f};
++                float sc_k_hi[GQA] = {0.0f, 0.0f, 0.0f};
+                 if (valid) {
+                     if constexpr (KV_FMT == KV_Q8_0) {
+                         const uint32_t ku[8] = { u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3] };
+@@ -476,22 +504,26 @@
+                         for (int i = 0; i < 4; ++i) {
+                             __half2 kh01, kh23;
+                             unpack_nibbles<KV_FMT>(ku[i], 0, k_high >> (8 * i), kh01, kh23);
++                            const float4 k0 = decode_codes_f32<KV_FMT>(kh01, kh23, dm_kh);
+                             #pragma unroll
+                             for (int g = 0; g < GQA; ++g) {
+                                 const float4 qv0 = smem.q.q4[g][q4_off + 2 * i + 0];
+-                                sc_k[g] = fmaf(__low2float(kh01),  qv0.x, sc_k[g]);
+-                                sc_k[g] = fmaf(__high2float(kh01), qv0.y, sc_k[g]);
+-                                sc_k[g] = fmaf(__low2float(kh23),  qv0.z, sc_k[g]);
+-                                sc_k[g] = fmaf(__high2float(kh23), qv0.w, sc_k[g]);
++                                float & acc = (KV_FMT == KV_Q5_1 && i >= 2) ? sc_k_hi[g] : sc_k[g];
++                                acc = fmaf(k0.x, qv0.x, acc);
++                                acc = fmaf(k0.y, qv0.y, acc);
++                                acc = fmaf(k0.z, qv0.z, acc);
++                                acc = fmaf(k0.w, qv0.w, acc);
+                             }
+                             unpack_nibbles<KV_FMT>(ku[i], 1, k_high >> (8 * i), kh01, kh23);
++                            const float4 k1 = decode_codes_f32<KV_FMT>(kh01, kh23, dm_kh);
+                             #pragma unroll
+                             for (int g = 0; g < GQA; ++g) {
+                                 const float4 qv1 = smem.q.q4[g][q4_off + 2 * i + 1];
+-                                sc_k[g] = fmaf(__low2float(kh01),  qv1.x, sc_k[g]);
+-                                sc_k[g] = fmaf(__high2float(kh01), qv1.y, sc_k[g]);
+-                                sc_k[g] = fmaf(__low2float(kh23),  qv1.z, sc_k[g]);
+-                                sc_k[g] = fmaf(__high2float(kh23), qv1.w, sc_k[g]);
++                                float & acc = (KV_FMT == KV_Q5_1 && i >= 2) ? sc_k_hi[g] : sc_k[g];
++                                acc = fmaf(k1.x, qv1.x, acc);
++                                acc = fmaf(k1.y, qv1.y, acc);
++                                acc = fmaf(k1.z, qv1.z, acc);
++                                acc = fmaf(k1.w, qv1.w, acc);
+                             }
+                         }
+                     }
+@@ -499,7 +531,7 @@
+                     const float m_k = (KV_AFFINE<KV_FMT>) ? __high2float(dm_kh) : 0.0f;
+                     #pragma unroll
+                     for (int g = 0; g < GQA; ++g) {
+-                        sc_k[g] = (KV_AFFINE<KV_FMT>)
++                        sc_k[g] = KV_FMT == KV_Q5_1 ? (sc_k[g] + sc_k_hi[g]) : (KV_AFFINE<KV_FMT>)
+                             ? fmaf(sc_k[g], d_k, m_k * smem.q.q_sum[g][blk])
+                             : (sc_k[g] * d_k);
+                     }
+@@ -591,6 +623,10 @@
+                             #pragma unroll
+                             for (int g = 0; g < GQA; ++g) {
+                                 const float wg   = __shfl(w_k[g], kk * 4, 32);
++                                if constexpr (KV_FMT == KV_Q5_1) {
++                                    decode_accumulate_v(o_reg[g], decode_codes_f32<KV_FMT>(vh01, vh23, dm_v), wg);
++                                    continue;
++                                }
+                                 const float w_dv = wg * d_v;
+                                 const float w_mv = wg * m_v;
+                                 o_reg[g][0] = fmaf(__low2float(vh01),  w_dv, o_reg[g][0] + w_mv);

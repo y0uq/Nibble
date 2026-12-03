@@ -87,6 +87,7 @@ struct KVLayout {
 };
 
 static constexpr KVLayout kv_layout(int32_t type) {
+    if (type == KV_Q5_1) return {KV_Q5_1_QS_BYTES, HEAD_DIM / 16};
     return {
         (size_t)(type == KV_Q8_0 ? HEAD_DIM : HEAD_DIM / 2),
         (size_t)(type == KV_Q4_1 ? HEAD_DIM / 16 : HEAD_DIM / 32),
@@ -197,6 +198,11 @@ static inline size_t moe_perm_act_floats(size_t ub) {
 
 bool InklingEngine::init(const std::string & model_path, const EngineConfig & cfg, bool verify_repack) {
     cfg_ = cfg;
+    if (cfg_.kv_type_swa == KV_Q5_1 ||
+        (cfg_.kv_type_global == KV_Q5_1 && (cfg_.n_slots != 1 || cfg_.sparse_pages != 0 || cfg_.verify_batch != 0))) {
+        std::fprintf(stderr, "Q5_1 KV requires global attention, --slots 1, --sparse-pages 0 and direct decode\n");
+        return false;
+    }
     if (cfg_.prefill_ubatch < 1 || cfg_.prefill_ubatch > FP8_MAX_UBATCH) {
         std::fprintf(stderr, "InklingEngine: invalid prefill_ubatch=%d (expected 1..%d)\n",
                      cfg_.prefill_ubatch, FP8_MAX_UBATCH);
@@ -885,6 +891,7 @@ void InklingEngine::record_layer(
     const int phys = slot_to_phys(slot);
     const auto & L = weights_.layers[phys];
     const bool is_swa = L.is_swa;
+    const bool q5_kv = !is_swa && cfg_.kv_type_global == KV_Q5_1;
     const size_t tok_embd_stride = (size_t)n_tokens * N_EMBD;
 
     // Step 8A: row offsets of the [MAX_UBATCH, ...] activation buffers for the
@@ -932,11 +939,11 @@ void InklingEngine::record_layer(
     //      launches (Pass-0 norm+QKV, Pass-1/2 A+QKV) and skip the split
     //      kernels when the winning fused launch takes over. --------------
     const bool s7i_decode   = (n_tokens == 1 && d_meta != nullptr);
-    const bool s7i_mixqkv   = s7i_decode && messages == nullptr && !attn_already_mixed &&
+    const bool s7i_mixqkv   = s7i_decode && !q5_kv && messages == nullptr && !attn_already_mixed &&
                               cfg_.fuse_mix_qkv != 0 &&
                               (std::getenv("INKLING_MQKV_SWA_ONLY") == nullptr || is_swa) &&
                               (std::getenv("INKLING_MQKV_GLOBAL_ONLY") == nullptr || !is_swa);
-    const bool s7i_aqkv2    = s7i_decode && messages != nullptr && FUSE_A &&
+    const bool s7i_aqkv2    = s7i_decode && !q5_kv && messages != nullptr && FUSE_A &&
                               cfg_.fuse_a_qkv >= 2 && !attn_already_mixed &&
                               mix_states0 != nullptr && mix_states1 != nullptr;
     const bool s7i_a_v3     = s7i_decode && messages != nullptr && FUSE_A &&
@@ -1179,7 +1186,8 @@ void InklingEngine::record_layer(
     const float * v_dyn = nullptr;
 
     // E (Step 7D): QKV GEMV + qkvr_prep in ONE launch (decode only; needs d_meta).
-    const bool fuse_e = FUSE_E && n_tokens == 1 && d_meta != nullptr;
+    // Q5_1 writes through core Q/K/V prep, including on GPUs that can run fusion E.
+    const bool fuse_e = FUSE_E && !q5_kv && n_tokens == 1 && d_meta != nullptr;
 
     if (shared_swa_inp) {
         // ONE launch computes all 6 projections: [q(3072) | gate(3072) | rel(384) | sink(24) | k(1024) | v(1024)] = 8600
@@ -2641,6 +2649,7 @@ static inline StepMeta make_step_meta(int32_t token_id, int32_t pos, int32_t swa
 // Step 8A: DSpark MTP support — tap capture, speculative verify, exact rollback
 // ============================================================================
 bool InklingEngine::enable_mtp_io() {
+    if (cfg_.kv_type_global == KV_Q5_1) return false;
     if (mtp_io_) return true;
     d_taps_        = alloc_gpu<uint16_t>((size_t)cfg_.prefill_ubatch * 4 * N_EMBD,  state_allocs_, total_vram_bytes_, stream_);
     d_verify_raw_  = alloc_gpu<float>((size_t)N_LAYER_SLOTS * MAX_VERIFY_TOKENS * N_SCONV_CHANNELS,

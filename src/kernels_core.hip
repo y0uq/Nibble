@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #include "inkling_engine.h"
 
 #include <algorithm>
@@ -1611,7 +1613,7 @@ static __device__ __forceinline__ uint32_t pack_u4x4_lo(int q0, int q1, int q2, 
 }
 
 // Quantizes 128 FWHT-rotated floats (4 contiguous floats per lane across Wave32) directly into
-// Head-Major SoA KV cache in Q8_0, Q4_1 (unsigned 0..15 + __half2(d, min)), or Q4_0 (signed -8..+7 + __half d).
+// Head-major SoA KV. Q4_1 and Q5_1 use unsigned codes and __half2(d, min).
 // Word-interleaved 4-bit packing (Option C): each uint32_t holds 8 consecutive elements:
 //   low nibbles of bytes 0..3 = elements 0..3, high nibbles of bytes 0..3 = elements 4..7.
 static __device__ __forceinline__ void store_kv_quantized(
@@ -1641,7 +1643,9 @@ static __device__ __forceinline__ void store_kv_quantized(
         if (sub == 0) {
             dst_d[head_slot * 4 + grp] = d_h;
         }
-    } else if (kv_slot.kv_type == KV_Q4_1) {
+    } else if (kv_slot.kv_type == KV_Q4_1 || kv_slot.kv_type == KV_Q5_1) {
+        const bool q5 = kv_slot.kv_type == KV_Q5_1;
+        const int max_code = q5 ? 31 : 15;
         float vmin = fminf(fminf(v.x, v.y), fminf(v.z, v.w));
         float vmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
         vmin = fminf(vmin, __shfl_xor(vmin, 4, 8));
@@ -1652,18 +1656,29 @@ static __device__ __forceinline__ void store_kv_quantized(
         vmax = fmaxf(vmax, __shfl_xor(vmax, 1, 8));
 
         const float span = vmax - vmin;
-        const float d_q  = span * (1.0f / 15.0f);
-        const float id_q = (span > 0.0f) ? (15.0f / span) : 0.0f;
+        const float d_q  = span * (q5 ? (1.0f / 31.0f) : (1.0f / 15.0f));
+        const float id_q = (span > 0.0f) ? ((float)max_code / span) : 0.0f;
 
-        const int q0 = min(15, max(0, __float2int_rn((v.x - vmin) * id_q)));
-        const int q1 = min(15, max(0, __float2int_rn((v.y - vmin) * id_q)));
-        const int q2 = min(15, max(0, __float2int_rn((v.z - vmin) * id_q)));
-        const int q3 = min(15, max(0, __float2int_rn((v.w - vmin) * id_q)));
+        const int q0 = min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
+        const int q1 = min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
+        const int q2 = min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
+        const int q3 = min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
 
+        int8_t * row = dst_qs + head_slot * (q5 ? KV_Q5_1_QS_BYTES : HEAD_DIM / 2);
         const uint32_t lo4 = pack_u4x4_lo(q0, q1, q2, q3);
         const uint32_t hi4 = __shfl_xor(lo4, 1, 32);
         if ((lane & 1) == 0) {
-            ((uint32_t *)(dst_qs + head_slot * (HEAD_DIM / 2)))[lane >> 1] = lo4 | (hi4 << 4);
+            ((uint32_t *)row)[lane >> 1] = lo4 | (hi4 << 4);
+        }
+        if (q5) {
+            uint32_t high = (uint32_t)((q0 >> 4) | ((q1 & 16) >> 3) |
+                                      ((q2 & 16) >> 2) | ((q3 & 16) >> 1)) << (4 * sub);
+            high |= __shfl_xor(high, 4, 8);
+            high |= __shfl_xor(high, 2, 8);
+            high |= __shfl_xor(high, 1, 8);
+            if (sub == 0) {
+                ((uint32_t *)(row + HEAD_DIM / 2))[grp] = high;
+            }
         }
         if (sub == 0) {
             ((__half2 *)dst_d)[head_slot * 4 + grp] = __floats2half2_rn(d_q, vmin);

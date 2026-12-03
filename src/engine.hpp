@@ -19,7 +19,12 @@ namespace inkling {
 static constexpr int MAX_VERIFY_TOKENS = 8;
 
 inline const char * kv_name_of(KVType type) {
-    return type == KV_Q4_1 ? "q4_1" : type == KV_Q4_0 ? "q4_0" : "q8_0";
+    switch (type) {
+        case KV_Q4_1: return "q4_1";
+        case KV_Q4_0: return "q4_0";
+        case KV_Q5_1: return "q5_1";
+        default:      return "q8_0";
+    }
 }
 
 struct EngineConfig {

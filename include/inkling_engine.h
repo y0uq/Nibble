@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #pragma once
 
 #include <cstddef>
@@ -163,13 +165,18 @@ enum KVType : int32_t {
     KV_Q8_0 = 0, // 128 B qs + 8 B d (__half[4])    = 136 B/head/tok
     KV_Q4_1 = 1, //  64 B qs + 16 B dm (__half2[4]) =  80 B/head/tok
     KV_Q4_0 = 2, //  64 B qs +  8 B d (__half[4])   =  72 B/head/tok
+    KV_Q5_1 = 3, //  64 B low + 16 B high + 16 B dm =  96 B/head/tok
 };
 
+// Q5_1 stores the usual 64 nibble bytes followed by four high-bit words.
+// In word b, bit i is the fifth bit of element 32*b + i.
+constexpr int KV_Q5_1_QS_BYTES = HEAD_DIM / 2 + HEAD_DIM / 8;
+
 struct KVCacheSlot {
-    int8_t  * k_qs    = nullptr; // Q8_0: [N_HEAD_KV, cap, 128]; Q4_1/Q4_0: [N_HEAD_KV, cap, 64]
-    __half  * k_d     = nullptr; // Q8_0/Q4_0: [N_HEAD_KV, cap, 4]; Q4_1: [N_HEAD_KV, cap, 8] (__half2[4])
-    int8_t  * v_qs    = nullptr; // Q8_0: [N_HEAD_KV, cap, 128]; Q4_1/Q4_0: [N_HEAD_KV, cap, 64]
-    __half  * v_d     = nullptr; // Q8_0/Q4_0: [N_HEAD_KV, cap, 4]; Q4_1: [N_HEAD_KV, cap, 8] (__half2[4])
+    int8_t  * k_qs    = nullptr; // [N_HEAD_KV, cap, bytes per head as above]
+    __half  * k_d     = nullptr; // Q4_1/Q5_1 use __half2[4]; Q8_0/Q4_0 use __half[4]
+    int8_t  * v_qs    = nullptr; // same layout as K
+    __half  * v_d     = nullptr; // same layout as K
     int32_t * k_pos   = nullptr; // [cap]
     int32_t   cap     = 0;
     int32_t   kv_type = KV_Q8_0;

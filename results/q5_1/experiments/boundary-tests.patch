@@ -1,0 +1,242 @@
+--- a/tests/test_rdna_kernels.hip
++++ b/tests/test_rdna_kernels.hip
+@@ -881,6 +881,229 @@
+     return ok;
+ }
+
++bool check_q5_writer_boundaries(hipStream_t stream) {
++    constexpr int n_max = 65;
++    constexpr int stride = N_KV + 4 * N_HEAD_KV;
++    Rng rng(8964);
++    KvTestBuf kv;
++    kv.init(rng, 128, KV_Q5_1, false, 0, 0);
++    std::vector<float> proj[2] = {std::vector<float>(n_max * stride), std::vector<float>(n_max * stride)};
++    std::vector<float> conv[2] = {std::vector<float>(N_KV * N_CONV), std::vector<float>(N_KV * N_CONV)};
++    for (auto & rows : proj) {
++        for (int t = 0; t < n_max; ++t) {
++            for (int c = 0; c < stride; ++c) rows[t * stride + c] = rng.uniform(c < N_KV ? -3.0f : -0.3f, c < N_KV ? 3.0f : 0.3f);
++        }
++    }
++    for (auto & weights : conv) {
++        for (float & w : weights) w = rng.uniform(-0.5f, 0.5f);
++    }
++    auto upload = [](const std::vector<float> & data) {
++        float * dst;
++        HIP_CHECK(hipMalloc(&dst, data.size() * sizeof(float)));
++        HIP_CHECK(hipMemcpy(dst, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice));
++        return dst;
++    };
++    float * d_proj[2] = {upload(proj[0]), upload(proj[1])};
++    float * d_conv[2] = {upload(conv[0]), upload(conv[1])};
++    constexpr size_t history_count = 2 * N_KV * N_CONV_HIST;
++    constexpr size_t zero_count = n_max * N_Q;
++    float * d_hist, * d_zero, * d_q, * d_rel;
++    StepMeta * d_step;
++    HIP_CHECK(hipMalloc(&d_hist, history_count * sizeof(float)));
++    HIP_CHECK(hipMalloc(&d_zero, zero_count * sizeof(float)));
++    HIP_CHECK(hipMalloc(&d_q, zero_count * sizeof(float)));
++    HIP_CHECK(hipMalloc(&d_rel, (size_t)n_max * N_HEAD * N_REL_EXTENT * sizeof(float)));
++    HIP_CHECK(hipMalloc(&d_step, sizeof(StepMeta)));
++    HIP_CHECK(hipMemset(d_zero, 0, zero_count * sizeof(float)));
++
++    auto reset = [&] {
++        HIP_CHECK(hipMemsetAsync(d_hist, 0, history_count * sizeof(float), stream));
++        HIP_CHECK(hipMemsetAsync(kv.slot.k_pos, 0xFF, kv.slot.cap * sizeof(int32_t), stream));
++    };
++    auto capture = [&](int n) {
++        HIP_CHECK(hipStreamSynchronize(stream));
++        std::vector<uint8_t> rows((size_t)n * N_HEAD_KV * 2 * (KV_Q5_1_QS_BYTES + 8 * sizeof(__half)));
++        uint8_t * dst = rows.data();
++        for (const void * p : {static_cast<void *>(kv.slot.k_qs), static_cast<void *>(kv.slot.v_qs),
++                              static_cast<void *>(kv.slot.k_d), static_cast<void *>(kv.slot.v_d)}) {
++            const size_t stride_bytes = p == kv.slot.k_qs || p == kv.slot.v_qs ? KV_Q5_1_QS_BYTES : 8 * sizeof(__half);
++            const size_t pitch = n * stride_bytes;
++            HIP_CHECK(hipMemcpy2D(dst, pitch, p, kv.slot.cap * stride_bytes, pitch, N_HEAD_KV, hipMemcpyDeviceToHost));
++            dst += pitch * N_HEAD_KV;
++        }
++        return rows;
++    };
++    auto history_ok = [&](int n) {
++        std::vector<float> history(history_count);
++        std::vector<int32_t> positions(kv.slot.cap);
++        HIP_CHECK(hipMemcpy(history.data(), d_hist, history.size() * sizeof(float), hipMemcpyDeviceToHost));
++        HIP_CHECK(hipMemcpy(positions.data(), kv.slot.k_pos, positions.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
++        for (int kv = 0; kv < 2; ++kv) {
++            for (int c = 0; c < N_KV; ++c) {
++                for (int t = 0; t < N_CONV_HIST; ++t) {
++                    if (history[(kv * N_KV + c) * N_CONV_HIST + t] != proj[kv][(n - N_CONV_HIST + t) * stride + c]) {
++                        return false;
++                    }
++                }
++            }
++        }
++        for (int t = 0; t < (int)positions.size(); ++t) {
++            if (positions[t] != (t < n ? t : -1)) return false;
++        }
++        return true;
++    };
++
++    bool all_ok = true;
++    std::vector<uint8_t> common;
++    for (const int n : {65, 64, 63}) {
++        reset();
++        launch_qkvr_prep_prefill(d_zero, N_Q, d_zero, d_zero, N_Q, d_zero, d_zero,
++                                d_proj[0], stride, d_conv[0], d_proj[0] + N_KV, stride,
++                                d_proj[1], stride, d_conv[1], d_proj[1] + N_KV, stride,
++                                d_hist, kv.slot, d_q, d_rel, true, n, 0, stream);
++        HIP_CHECK(hipStreamSynchronize(stream));
++        const bool state_ok = history_ok(n);
++        const auto bytes = capture(63);
++        if (n == n_max) common = bytes;
++        const bool same = bytes == common;
++        const bool ok = state_ok && same;
++        all_ok = all_ok && ok;
++        std::printf("[%s] Q5_1 writer boundary n=%d: prefix bytes %s, positions/history %s\n",
++                    ok ? "PASS" : "FAIL", n, same ? "match" : "differ", state_ok ? "pass" : "fail");
++    }
++    reset();
++    std::vector<StepMeta> steps(n_max);
++    for (int t = 0; t < n_max; ++t) {
++        StepMeta & step = steps[t];
++        step.pos = t;
++        step.kv_write_global = t;
++        step.tau = 1.0f;
++        HIP_CHECK(hipMemcpyAsync(d_step, &step, sizeof(step), hipMemcpyHostToDevice, stream));
++        launch_qkvr_prep_fused_decode(d_zero, N_Q, d_zero, d_zero, N_Q, d_zero, d_zero,
++                                     d_proj[0] + t * stride, stride, d_conv[0], d_proj[0] + t * stride + N_KV, stride,
++                                     d_proj[1] + t * stride, stride, d_conv[1], d_proj[1] + t * stride + N_KV, stride,
++                                     d_hist, kv.slot, d_q, d_rel, true, d_step, stream);
++    }
++    const auto serial_bytes = capture(63);
++    const bool state_ok = history_ok(n_max);
++    size_t different = 0;
++    for (size_t byte = 0; byte < common.size(); ++byte) different += common[byte] != serial_bytes[byte];
++    std::printf("[%s] Q5_1 writer serial n=65: %zu differing shared-prefix bytes of %zu, positions/history %s\n",
++                state_ok ? "PASS" : "FAIL", different, serial_bytes.size(), state_ok ? "pass" : "fail");
++
++    HIP_CHECK(hipFree(d_step)); HIP_CHECK(hipFree(d_rel)); HIP_CHECK(hipFree(d_q));
++    HIP_CHECK(hipFree(d_zero)); HIP_CHECK(hipFree(d_hist));
++    for (float * d : d_conv) HIP_CHECK(hipFree(d));
++    for (float * d : d_proj) HIP_CHECK(hipFree(d));
++    kv.destroy();
++    return all_ok && state_ok;
++}
++
++bool check_q5_attention_boundaries(float * d_tmp_o, float2 * d_tmp_meta, hipStream_t stream) {
++    constexpr int n_max = 65;
++    Rng rng(6465);
++    KvTestBuf kv;
++    kv.init(rng, 128, KV_Q5_1, false, n_max, 0);
++
++    std::vector<float> q((size_t)n_max * N_Q), gate(q.size());
++    std::vector<float> sink((size_t)n_max * N_HEAD), rel(sink.size() * N_REL_EXTENT);
++    for (float & v : q)    v = rng.uniform(-2.0f, 2.0f);
++    for (float & v : gate) v = rng.uniform(-1.5f, 1.5f);
++    for (float & v : sink) v = rng.uniform(-1.0f, 1.0f);
++    for (float & v : rel)  v = rng.uniform(-0.3f, 0.3f);
++
++    auto upload = [](const std::vector<float> & data) {
++        float * dst;
++        HIP_CHECK(hipMalloc(&dst, data.size() * sizeof(float)));
++        HIP_CHECK(hipMemcpy(dst, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice));
++        return dst;
++    };
++    float * d_q = upload(q), * d_gate = upload(gate), * d_sink = upload(sink), * d_rel = upload(rel);
++    float * d_out;
++    StepMeta * d_meta;
++    int32_t * d_done;
++    HIP_CHECK(hipMalloc(&d_out, q.size() * sizeof(float)));
++    HIP_CHECK(hipMalloc(&d_meta, sizeof(StepMeta)));
++    HIP_CHECK(hipMalloc(&d_done, N_HEAD_KV * sizeof(int32_t)));
++    HIP_CHECK(hipMemset(d_done, 0, N_HEAD_KV * sizeof(int32_t)));
++
++    const auto ref = cpu_fa_ref(q, kv, sink, rel, gate, n_max, 0);
++    const auto read = [&](float * host, size_t n) {
++        HIP_CHECK(hipStreamSynchronize(stream));
++        HIP_CHECK(hipMemcpy(host, d_out, n * sizeof(float), hipMemcpyDeviceToHost));
++    };
++    std::vector<float> prefill(q.size()), longest(q.size());
++    std::vector<float> decode(N_Q);
++    bool all_ok = true;
++
++    for (const int n : {65, 64, 63}) {
++        const size_t q_size = (size_t)n * N_Q;
++        launch_fa_relbias(d_q, kv.slot, d_sink, N_HEAD, d_rel, d_gate, N_Q,
++                          d_out, d_tmp_o, d_tmp_meta, n, 0, nullptr, stream);
++        read(prefill.data(), q_size);
++        if (n == n_max) longest = prefill;
++        const DiffStats pf = compare_vecs(prefill.data(), ref.data(), q_size);
++        float shared_prefix_delta = 0;
++        for (size_t i = 0; i < q_size; ++i) {
++            shared_prefix_delta = std::max(shared_prefix_delta, std::fabs(prefill[i] - longest[i]));
++        }
++
++        const size_t pos = (size_t)n - 1;
++        const size_t q_off = pos * N_Q;
++        const size_t h_off = pos * N_HEAD;
++        const auto launch_one = [&](const StepMeta * step, int32_t * done) {
++            launch_fa_relbias(d_q + q_off, kv.slot, d_sink + h_off, N_HEAD, d_rel + h_off * N_REL_EXTENT,
++                              d_gate + q_off, N_Q, d_out, d_tmp_o, d_tmp_meta, 1, (int)pos, step, stream, done);
++        };
++        launch_one(nullptr, nullptr);
++        read(decode.data(), N_Q);
++        const DiffStats eager = compare_vecs(decode.data(), ref.data() + q_off, N_Q);
++
++        StepMeta step{};
++        step.pos = (int)pos;
++        step.kv_len_global = n;
++        HIP_CHECK(hipMemcpy(d_meta, &step, sizeof(step), hipMemcpyHostToDevice));
++        launch_one(d_meta, nullptr);
++        read(decode.data(), N_Q);
++        const DiffStats split = compare_vecs(decode.data(), ref.data() + q_off, N_Q);
++
++        hipGraph_t graph;
++        hipGraphExec_t exec;
++        HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
++        launch_one(d_meta, d_done);
++        HIP_CHECK(hipStreamEndCapture(stream, &graph));
++        HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
++        double graph_max = 0;
++        bool graph_ok = true;
++        for (int repeat = 0; repeat < 4; ++repeat) {
++            // Empty splits must be ignored even if their output scratch is stale.
++            HIP_CHECK(hipMemsetAsync(d_tmp_o, 0xFF, (size_t)48 * N_Q * sizeof(float), stream));
++            HIP_CHECK(hipGraphLaunch(exec, stream));
++            read(decode.data(), N_Q);
++            const DiffStats captured = compare_vecs(decode.data(), ref.data() + q_off, N_Q);
++            graph_max = std::max(graph_max, captured.max_abs);
++            graph_ok = graph_ok && captured.nan_cnt == 0;
++        }
++        HIP_CHECK(hipGraphExecDestroy(exec));
++        HIP_CHECK(hipGraphDestroy(graph));
++        int32_t counters[N_HEAD_KV]{};
++        HIP_CHECK(hipMemcpy(counters, d_done, sizeof(counters), hipMemcpyDeviceToHost));
++        for (const int32_t counter : counters) graph_ok = graph_ok && counter == 0;
++
++        const bool ok = pf.nan_cnt == 0 && pf.max_abs < 3e-3 && shared_prefix_delta < 1e-6 &&
++            eager.nan_cnt == 0 && eager.max_abs < 1e-4 && split.nan_cnt == 0 && split.max_abs < 1e-4 &&
++            graph_ok && graph_max < 1e-4;
++        all_ok = all_ok && ok;
++        std::printf("[%s] Q5_1 boundary n=%d: prefill %.9g, prefix delta %.9g, eager %.9g, split %.9g, graph %.9g\n",
++                    ok ? "PASS" : "FAIL", n, pf.max_abs, shared_prefix_delta, eager.max_abs, split.max_abs, graph_max);
++    }
++
++    HIP_CHECK(hipFree(d_done)); HIP_CHECK(hipFree(d_meta)); HIP_CHECK(hipFree(d_out));
++    HIP_CHECK(hipFree(d_q)); HIP_CHECK(hipFree(d_gate)); HIP_CHECK(hipFree(d_sink)); HIP_CHECK(hipFree(d_rel));
++    kv.destroy();
++    return all_ok;
++}
++
+ bool run_test_fa_prefill_wmma(hipStream_t stream) {
+     Rng rng(5005);
+     bool all_ok = true;
+@@ -961,6 +1184,9 @@
+             kv.destroy();
+         }
+     }
++
++    all_ok = check_q5_attention_boundaries(d_tmp_o, d_tmp_meta, stream) && all_ok;
++    all_ok = check_q5_writer_boundaries(stream) && all_ok;
+
+     HIP_CHECK(hipFree(d_tmp_o));
+     HIP_CHECK(hipFree(d_tmp_meta));

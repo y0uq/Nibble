@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 // ============================================================================
 // test_rdna_kernels.hip — Standalone RDNA3 / RDNA4 GPU Kernel Verification Suite
 // ============================================================================
@@ -645,8 +647,9 @@ struct KvTestBuf {
         slot.cap = cap;
         slot.kv_type = kv_type;
         slot.is_swa = is_swa;
-        const int qs_per_tok = (kv_type == KV_Q8_0) ? HEAD_DIM : (HEAD_DIM / 2);
-        const int d_per_tok  = (kv_type == KV_Q4_1) ? 8 : 4;
+        const bool q5 = kv_type == KV_Q5_1;
+        const int qs_per_tok = q5 ? KV_Q5_1_QS_BYTES : (kv_type == KV_Q8_0 ? HEAD_DIM : HEAD_DIM / 2);
+        const int d_per_tok  = (kv_type == KV_Q4_1 || q5) ? 8 : 4;
 
         std::vector<int8_t> h_kqs((size_t)N_HEAD_KV * cap * qs_per_tok, 0);
         std::vector<int8_t> h_vqs((size_t)N_HEAD_KV * cap * qs_per_tok, 0);
@@ -680,20 +683,29 @@ struct KvTestBuf {
                                 hqs[base_q + blk * 32 + j] = q;
                                 deq[base_f + blk * 32 + j] = df * (double)q;
                             }
-                        } else if (kv_type == KV_Q4_1) {
-                            const __half dh = __float2half(rng.uniform(0.03f, 0.08f));
+                        } else if (kv_type == KV_Q4_1 || q5) {
+                            const float scale = rng.uniform(0.03f, 0.08f);
+                            const __half dh = __float2half(q5 ? scale * 0.5f : scale);
                             const __half mh = __float2half(rng.uniform(-0.6f, -0.2f));
                             hd[base_d + blk * 2 + 0] = dh;
                             hd[base_d + blk * 2 + 1] = mh;
                             const double df = (double)__half2float(dh);
                             const double mf = (double)__half2float(mh);
+                            uint32_t high = 0;
                             for (int w = 0; w < 4; ++w) {
                                 for (int j = 0; j < 4; ++j) {
-                                    const int lo = rng.randint(0, 15);
-                                    const int hi = rng.randint(0, 15);
-                                    hqs[base_q + blk * 16 + w * 4 + j] = (int8_t)(lo | (hi << 4));
+                                    const int lo = rng.randint(0, q5 ? 31 : 15);
+                                    const int hi = rng.randint(0, q5 ? 31 : 15);
+                                    hqs[base_q + blk * 16 + w * 4 + j] = (int8_t)((lo & 15) | ((hi & 15) << 4));
+                                    high |= (uint32_t)(lo >> 4) << (w * 8 + j);
+                                    high |= (uint32_t)(hi >> 4) << (w * 8 + j + 4);
                                     deq[base_f + blk * 32 + w * 8 + j]     = df * (double)lo + mf;
                                     deq[base_f + blk * 32 + w * 8 + j + 4] = df * (double)hi + mf;
+                                }
+                            }
+                            if (q5) {
+                                for (int byte = 0; byte < 4; ++byte) {
+                                    hqs[base_q + HEAD_DIM / 2 + blk * 4 + byte] = (int8_t)(high >> (byte * 8));
                                 }
                             }
                         } else { // KV_Q4_0
@@ -815,10 +827,64 @@ std::vector<double> cpu_fa_ref(
 // ============================================================================
 // Test 5: GQA FlashAttention Prefill WMMA (SWA + Global, Q8_0 / Q4_1 / Q4_0)
 // ============================================================================
+bool check_q5_writer(KVCacheSlot kv, float * d_q_out, float * d_rel_out, hipStream_t stream) {
+    // Generate native-basis rows whose rotated 32-value blocks visit all Q5 codes.
+    auto code = [](int t, int h, int i) { return (5 * i + (i / 32) + 3 * h + t) & 31; };
+    std::vector<float> raw(2 * N_KV);
+    for (int t = 0; t < 2; ++t) {
+        for (int h = 0; h < N_HEAD_KV; ++h) {
+            double head[HEAD_DIM];
+            for (int i = 0; i < HEAD_DIM; ++i) head[i] = (code(t, h, i) - 16) / 16.0;
+            fwht128_cpu(head);
+            for (int i = 0; i < HEAD_DIM; ++i) raw[t * N_KV + h * HEAD_DIM + i] = (float)head[i];
+        }
+    }
+    float *d_raw, *d_zero, *d_hist;
+    StepMeta *d_meta;
+    const size_t hist_bytes = 2 * N_KV * N_CONV_HIST * sizeof(float);
+    const size_t zero_bytes = N_REL_EXTENT * N_REL * sizeof(float);
+    HIP_CHECK(hipMalloc(&d_raw, raw.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_zero, zero_bytes));
+    HIP_CHECK(hipMalloc(&d_hist, hist_bytes));
+    HIP_CHECK(hipMalloc(&d_meta, sizeof(StepMeta)));
+    HIP_CHECK(hipMemsetAsync(d_zero, 0, zero_bytes, stream));
+    HIP_CHECK(hipMemsetAsync(d_hist, 0, hist_bytes, stream));
+    HIP_CHECK(hipMemcpyAsync(d_raw, raw.data(), raw.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+    StepMeta meta{};
+    meta.pos = 2;
+    meta.kv_write_global = 2;
+    HIP_CHECK(hipMemcpyAsync(d_meta, &meta, sizeof(meta), hipMemcpyHostToDevice, stream));
+    launch_qkvr_prep_prefill(d_zero, N_Q, d_zero, d_zero, N_HEAD * N_REL, d_zero, d_zero,
+                            d_raw, N_KV, d_zero, nullptr, 0, d_raw, N_KV, d_zero, nullptr, 0,
+                            d_hist, kv, d_q_out, d_rel_out, false, 2, 0, stream);
+    launch_qkvr_prep_fused_decode(d_zero, N_Q, d_zero, d_zero, N_HEAD * N_REL, d_zero, d_zero,
+                                  d_raw, N_KV, d_zero, nullptr, 0, d_raw, N_KV, d_zero, nullptr, 0,
+                                  d_hist, kv, d_q_out, d_rel_out, false, d_meta, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    bool ok = true;
+    uint8_t rows[3][KV_Q5_1_QS_BYTES];
+    for (int h = 0; h < N_HEAD_KV; ++h) {
+        for (const int8_t * qs : {kv.k_qs, kv.v_qs}) {
+            HIP_CHECK(hipMemcpy(rows, qs + (size_t)h * kv.cap * KV_Q5_1_QS_BYTES, sizeof(rows), hipMemcpyDeviceToHost));
+            for (int t = 0; t < 3; ++t) {
+                for (int i = 0; i < HEAD_DIM; ++i) {
+                    const int lo = (rows[t][(i / 8) * 4 + (i & 3)] >> (i & 4)) & 15;
+                    const int high = (rows[t][HEAD_DIM / 2 + i / 8] >> (i & 7)) & 1;
+                    ok = ok && (lo | (high << 4)) == code(t % 2, h, i);
+                }
+            }
+        }
+    }
+    HIP_CHECK(hipFree(d_meta)); HIP_CHECK(hipFree(d_hist)); HIP_CHECK(hipFree(d_zero)); HIP_CHECK(hipFree(d_raw));
+    std::printf("[%s] 5. Q5_1 writer (all 32 codes, K/V, prefill and decode)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool run_test_fa_prefill_wmma(hipStream_t stream) {
     Rng rng(5005);
     bool all_ok = true;
-    const char * kv_names[3] = {"Q8_0", "Q4_1", "Q4_0"};
+    const char * kv_names[] = {"Q8_0", "Q4_1", "Q4_0", "Q5_1"};
 
     // Scratch buffers for split-K
     float *d_tmp_o;
@@ -826,8 +892,9 @@ bool run_test_fa_prefill_wmma(hipStream_t stream) {
     HIP_CHECK(hipMalloc(&d_tmp_o,    (size_t)8 * MAX_UBATCH * N_HEAD * HEAD_DIM * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_tmp_meta, (size_t)8 * MAX_UBATCH * N_HEAD * sizeof(float2)));
 
-    for (int kvt = 0; kvt < 3; ++kvt) {
+    for (int kvt : {KV_Q8_0, KV_Q4_1, KV_Q4_0, KV_Q5_1}) {
         for (int is_swa = 0; is_swa <= 1; ++is_swa) {
+            if (kvt == KV_Q5_1 && is_swa) continue;
             const int n_tokens = 73; // >64 -> 2 Q-blocks with tail
             const int pos_start = is_swa ? 1600 : 120; // SWA tests ring wrap-around past cap=1536!
             const int cap = is_swa ? 1536 : 512;
@@ -871,6 +938,23 @@ bool run_test_fa_prefill_wmma(hipStream_t stream) {
             std::printf("[%s] 5. FA Prefill WMMA (%s %s, M=%d): max_abs=%.4f cos=%.7f\n",
                         ok ? "PASS" : "FAIL", is_swa ? "SWA   " : "Global", kv_names[kvt],
                         n_tokens, st.max_abs, st.cos_sim);
+
+            if (kvt == KV_Q5_1) {
+                // The final query has both complete and partial groups of eight keys.
+                const int last = n_tokens - 1;
+                const size_t q_off = (size_t)last * N_Q;
+                launch_fa_relbias(d_q + q_off, kv.slot, d_sinks + (size_t)last * N_HEAD, N_HEAD,
+                                  d_rel + (size_t)last * N_HEAD * N_REL_EXTENT, d_qg + q_off, N_Q,
+                                  d_out, d_tmp_o, d_tmp_meta, 1, pos_start + last, nullptr, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                HIP_CHECK(hipMemcpy(h_out.data(), d_out, N_Q * sizeof(float), hipMemcpyDeviceToHost));
+                const DiffStats dec = compare_vecs(h_out.data(), ref.data() + q_off, N_Q);
+                const bool dec_ok = dec.nan_cnt == 0 && dec.cos_sim > 0.99999 && dec.max_abs < 1e-4;
+                all_ok = all_ok && dec_ok;
+                std::printf("[%s] 5. FA Decode (Global Q5_1): max_abs=%.6f cos=%.7f\n",
+                            dec_ok ? "PASS" : "FAIL", dec.max_abs, dec.cos_sim);
+                all_ok = check_q5_writer(kv.slot, d_out, d_rel, stream) && all_ok;
+            }
 
             HIP_CHECK(hipFree(d_q)); HIP_CHECK(hipFree(d_sinks)); HIP_CHECK(hipFree(d_rel));
             HIP_CHECK(hipFree(d_qg)); HIP_CHECK(hipFree(d_out));

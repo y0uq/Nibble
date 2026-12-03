@@ -1,0 +1,433 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -89,6 +89,7 @@
+ add_hip_object(repack_soa            "src/repack_soa.hip")
+ add_hip_object(kernels_core          "src/kernels_core.hip")
+ add_hip_object(kernels_fa            "src/kernels_fa_relbias.hip")
++add_hip_object(router_reference      "src/router_reference_scratch.hip")
+ add_hip_object(kernels_gemv_soa      "src/kernels_gemv_soa.hip")
+ add_hip_object(kernels_wmma          "src/kernels_wmma_prefill.hip")
+ add_hip_object(kernels_vision        "src/kernels_vision.hip")
+@@ -147,6 +148,7 @@
+     ${repack_soa_OBJ}
+     ${kernels_core_OBJ}
+     ${kernels_fa_OBJ}
++    ${router_reference_OBJ}
+     ${kernels_gemv_soa_OBJ}
+     ${kernels_wmma_OBJ}
+     ${kernels_vision_OBJ}
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -17,6 +17,8 @@
+ // split out so each stage can be A/B benchmarked against its kernels_moe_v3
+ // counterpart in isolation.  They are the exact old two launches.
+ namespace inkling {
++void launch_reference_router(const float * norm, const __half * weights, const float * bias,
++    int32_t * ids, float * coeffs, int tokens, bool round_input_to_half, hipStream_t stream);
+ void launch_moe_nvfp4_gate_up_ship(
+     const SoaNVFP4Experts & gate_up,
+     const float * x_norm, const int32_t * topk_ids, float * act,
+@@ -892,6 +894,43 @@
+     const auto & L = weights_.layers[phys];
+     const bool is_swa = L.is_swa;
+     const bool q5_kv = !is_swa && cfg_.kv_type_global == KV_Q5_1;
++    const bool first_prefill = pos_start == 0 && n_tokens > 1 && d_meta == nullptr;
++    const char * trace = first_prefill ? std::getenv("NIB_DIAG_TRACE") : nullptr;
++    const char * route_replay = first_prefill ? std::getenv("NIB_DIAG_ROUTE_REPLAY") : nullptr;
++    const char * fa_replay = first_prefill ? std::getenv("NIB_DIAG_FA_REPLAY") : nullptr;
++    const char * key_replay = first_prefill ? std::getenv("NIB_DIAG_KEY_REPLAY") : nullptr;
++    const char * value_replay = first_prefill ? std::getenv("NIB_DIAG_VALUE_REPLAY") : nullptr;
++    const char * route_slot = std::getenv("NIB_DIAG_ROUTE_SLOT");
++    const char * fa_slot = std::getenv("NIB_DIAG_FA_SLOT");
++    auto diag_path = [&](const char * dir, const char * name) {
++        return std::string(dir) + "/" + std::to_string(slot) + "-" + name + ".bin";
++    };
++    auto diag_dump = [&](const char * name, const void * src, size_t bytes, size_t pitch = 0, int heads = 1) {
++        std::vector<uint8_t> data(bytes * heads);
++        if (heads == 1) {
++            HIP_CHECK(hipMemcpyAsync(data.data(), src, bytes, hipMemcpyDeviceToHost, stream_));
++        } else {
++            HIP_CHECK(hipMemcpy2DAsync(data.data(), bytes, src, pitch, bytes, heads, hipMemcpyDeviceToHost, stream_));
++        }
++        HIP_CHECK(hipStreamSynchronize(stream_));
++        FILE * f = std::fopen(diag_path(trace, name).c_str(), "wb");
++        if (!f || std::fwrite(data.data(), 1, data.size(), f) != data.size()) std::abort();
++        std::fclose(f);
++    };
++    auto diag_replay = [&](const char * dir, const char * name, void * dst, size_t bytes,
++                           size_t pitch = 0, int heads = 1) {
++        std::vector<uint8_t> data(bytes * heads);
++        FILE * f = std::fopen(diag_path(dir, name).c_str(), "rb");
++        if (!f || std::fread(data.data(), 1, data.size(), f) != data.size() || std::fgetc(f) != EOF) std::abort();
++        std::fclose(f);
++        if (heads == 1) {
++            HIP_CHECK(hipMemcpyAsync(dst, data.data(), bytes, hipMemcpyHostToDevice, stream_));
++        } else {
++            HIP_CHECK(hipMemcpy2DAsync(dst, pitch, data.data(), bytes, bytes, heads, hipMemcpyHostToDevice, stream_));
++        }
++        HIP_CHECK(hipStreamSynchronize(stream_));
++    };
++    if (trace) diag_dump("input-last", cur_in + (size_t)(n_tokens - 1) * N_EMBD, N_EMBD * sizeof(float));
+     const size_t tok_embd_stride = (size_t)n_tokens * N_EMBD;
+
+     // Step 8A: row offsets of the [MAX_UBATCH, ...] activation buffers for the
+@@ -1465,6 +1504,21 @@
+         dump("reltab  ", rel_table_, (size_t)stage_rows * N_HEAD * N_REL_EXTENT);
+     }
+
++    // The first global visit has the same projections across the tested formats.
++    if (!is_swa && slot == 5 && (key_replay || value_replay)) {
++        const KVLayout layout = kv_layout(cur_kv.kv_type);
++        const size_t packed = layout.qs_bytes_per_head;
++        const size_t meta = layout.d_halves_per_head * sizeof(__half);
++        auto replay = [&](const char * dir, bool values) {
++            diag_replay(dir, values ? "values" : "keys", values ? cur_kv.v_qs : cur_kv.k_qs,
++                        n_tokens * packed, cur_kv.cap * packed, N_HEAD_KV);
++            diag_replay(dir, values ? "value-meta" : "key-meta", values ? cur_kv.v_d : cur_kv.k_d,
++                        n_tokens * meta, cur_kv.cap * meta, N_HEAD_KV);
++        };
++        if (key_replay) replay(key_replay, false);
++        if (value_replay) replay(value_replay, true);
++    }
++
+     // 7. Native RDNA3 On-The-Fly RelBias FlashAttention + fused output FWHT-128 + sigmoid(qgate)
+     //    Global layers with --sparse-pages > 0 use Quest-style block-sparse attention
+     //    over the query-selected 64-position KV pages; SWA layers stay dense (window <= 1536).
+@@ -1852,6 +1906,39 @@
+         }
+     }
+
++    if (trace) {
++        const size_t last = (size_t)n_tokens - 1;
++        diag_dump("attention", fa_out_, (size_t)n_tokens * N_Q * sizeof(float));
++        if (!is_swa) {
++            const KVLayout layout = kv_layout(cur_kv.kv_type);
++            const size_t qs = layout.qs_bytes_per_head;
++            const size_t dm = layout.d_halves_per_head * sizeof(__half);
++            diag_dump("keys", cur_kv.k_qs, n_tokens * qs, cur_kv.cap * qs, N_HEAD_KV);
++            diag_dump("values", cur_kv.v_qs, n_tokens * qs, cur_kv.cap * qs, N_HEAD_KV);
++            diag_dump("key-meta", cur_kv.k_d, n_tokens * dm, cur_kv.cap * dm, N_HEAD_KV);
++            diag_dump("value-meta", cur_kv.v_d, n_tokens * dm, cur_kv.cap * dm, N_HEAD_KV);
++            diag_dump("positions", cur_kv.k_pos, n_tokens * sizeof(int32_t));
++            diag_dump("q-last", q_prep_ + last * N_Q, N_Q * sizeof(float));
++            diag_dump("sink-last", sinks + last * q_stride, N_HEAD * sizeof(float));
++            diag_dump("gate-last", qgate + last * q_stride, N_Q * sizeof(float));
++            diag_dump("rel-last", rel_table_ + last * N_HEAD * N_REL_EXTENT, N_HEAD * N_REL_EXTENT * sizeof(float));
++            if (std::getenv("NIB_DIAG_ATTN_FULL")) {
++                diag_dump("q-all", q_prep_, (size_t)n_tokens * N_Q * sizeof(float));
++                diag_dump("sink-all", sinks, N_HEAD * sizeof(float), q_stride * sizeof(float), n_tokens);
++                diag_dump("gate-all", qgate, N_Q * sizeof(float), q_stride * sizeof(float), n_tokens);
++                const size_t rel_stride = N_HEAD * N_REL_EXTENT * sizeof(float);
++                diag_dump("rel-all", rel_table_, (size_t)n_tokens * rel_stride);
++            }
++            diag_dump("key-proj", k_raw, (size_t)n_tokens * k_stride * sizeof(float));
++            diag_dump("value-proj", v_raw, (size_t)n_tokens * v_stride * sizeof(float));
++            diag_dump("key-conv", L.attn_k_conv, N_KV * N_CONV * sizeof(float));
++            diag_dump("value-conv", L.attn_v_conv, N_KV * N_CONV * sizeof(float));
++        }
++    }
++    if (!is_swa && fa_replay && (!fa_slot || slot == std::atoi(fa_slot))) {
++        diag_replay(fa_replay, "attention", fa_out_, (size_t)n_tokens * N_Q * sizeof(float));
++    }
++
+     // 8. Attention output projection wo + fused attn_post_conv + residual handling
+     const float * attn_res_add = nullptr;
+     if (ip % ATTN_RES_BLOCK_SIZE == 0) {
+@@ -2108,6 +2195,31 @@
+                 ffn_x, L.ffn_norm, L.ffn_gate_inp, L.ffn_exp_probs_b,
+                 x_norm_, topk_ids_, topk_w_, n_tokens, stream_, buf_router_scratch_);
+         }
++    }
++
++    if (const char * precision = std::getenv("NIB_DIAG_ROUTER_REFERENCE")) {
++        const bool emulate_prefill_inputs = std::strcmp(precision, "native-input") == 0;
++        if (emulate_prefill_inputs || std::strcmp(precision, "wide-input") == 0) {
++            launch_reference_router(x_norm_, L.ffn_gate_inp, L.ffn_exp_probs_b,
++                topk_ids_, topk_w_, n_tokens, emulate_prefill_inputs && n_tokens > 16, stream_);
++        }
++    }
++
++    const size_t route_ids_bytes = (size_t)n_tokens * TOP_K * sizeof(int32_t);
++    const size_t route_weights_bytes = (size_t)n_tokens * TOP_K * sizeof(float);
++    if (trace) {
++        diag_dump("route-ids", topk_ids_, route_ids_bytes);
++        diag_dump("route-weights", topk_w_, route_weights_bytes);
++        diag_dump("router-last", x_norm_ + (size_t)(n_tokens - 1) * N_EMBD, N_EMBD * sizeof(float));
++        if (std::getenv("NIB_DIAG_ROUTER_FULL")) {
++            diag_dump("router-all", x_norm_, static_cast<size_t>(n_tokens) * N_EMBD * sizeof(float));
++        }
++        diag_dump("router-matrix", L.ffn_gate_inp, N_EXPERT * N_EMBD * sizeof(__half));
++        diag_dump("router-bias", L.ffn_exp_probs_b, N_EXPERT * sizeof(float));
++    }
++    if (route_replay && (!route_slot || slot == std::atoi(route_slot))) {
++        diag_replay(route_replay, "route-ids", topk_ids_, route_ids_bytes);
++        diag_replay(route_replay, "route-weights", topk_w_, route_weights_bytes);
+     }
+
+     if (const char * dp = std::getenv("INKLING_DUMP_ROUTER")) {
+--- a/src/kernels_fa_relbias.hip
++++ b/src/kernels_fa_relbias.hip
+@@ -7,6 +7,7 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+
+ namespace inkling {
+@@ -1954,6 +1955,8 @@
+     (void)NK16;
+ }
+
++#include "q5_attention_reference_scratch.inc"
++
+ } // anonymous namespace
+
+ // ============================================================================
+@@ -1978,6 +1981,21 @@
+     }
+
+     const bool is_swa = kv_slot.is_swa;
++    static const char * reference_precision = std::getenv("NIB_DIAG_GLOBAL_ATTENTION");
++    if (!is_swa && kv_slot.kv_type != KV_Q4_0 && reference_precision != nullptr) {
++        if (std::strcmp(reference_precision, "fp64") == 0) {
++            launch_reference_global_attention<double>(
++                q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
++                out, n_tokens, pos_start, d_meta, stream);
++            return;
++        }
++        if (std::strcmp(reference_precision, "fp32") == 0) {
++            launch_reference_global_attention<float>(
++                q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
++                out, n_tokens, pos_start, d_meta, stream);
++            return;
++        }
++    }
+
+     if (n_tokens > 1 && d_meta == nullptr) {
+         const int n_kv = is_swa ? std::min(pos_start + n_tokens, kv_slot.cap) : (pos_start + n_tokens);
+--- /dev/null
++++ b/src/q5_attention_reference_scratch.inc
+@@ -0,0 +1,152 @@
++// Independent dense-global attention for quantizer diagnostics.
++// Each wave owns an entire query head. Keys are processed in position order.
++// This shares the cache format with native attention and no kernel arithmetic.
++template <int Format, typename Acc>
++static __device__ __forceinline__ Acc reference_kv_value(
++        const int8_t * codes, const __half * metadata, size_t row, int dim) {
++    constexpr bool affine = Format == KV_Q4_1 || Format == KV_Q5_1;
++    constexpr int code_stride = Format == KV_Q8_0 ? HEAD_DIM
++                              : Format == KV_Q5_1 ? KV_Q5_1_QS_BYTES : HEAD_DIM / 2;
++    const int group = dim / 32;
++    const __half * block_meta = metadata + (row * 4 + group) * (affine ? 2 : 1);
++    const int8_t * packed = codes + row * code_stride;
++    int code;
++    if constexpr (Format == KV_Q8_0) {
++        code = packed[dim];
++    } else {
++        const int byte_index = (dim / 8) * 4 + dim % 4;
++        const uint8_t low = static_cast<uint8_t>(packed[byte_index]);
++        code = (low >> (4 * ((dim / 4) % 2))) & 15;
++        if constexpr (Format == KV_Q5_1) {
++            const uint8_t upper = static_cast<uint8_t>(packed[HEAD_DIM / 2 + dim / 8]);
++            code += ((upper >> (dim % 8)) & 1) * 16;
++        }
++    }
++    const Acc scale = static_cast<Acc>(__half2float(block_meta[0]));
++    if constexpr (affine) {
++        const Acc offset = static_cast<Acc>(__half2float(block_meta[1]));
++        return scale * code + offset;
++    }
++    return scale * code;
++}
++
++template <typename Acc>
++static __device__ __forceinline__ Acc reference_exp(Acc x) {
++    if constexpr (sizeof(Acc) == sizeof(double)) {
++        return exp(x);
++    }
++    return expf(x);
++}
++
++template <int Format, typename Acc>
++static __global__ void reference_global_attention(
++        const float * q, KVCacheSlot cache, const float * sinks, int sink_stride,
++        const float * rel_table, const float * gate, int gate_stride, float * out,
++        int pos_start, const StepMeta * decode) {
++    constexpr int Wave = 32;
++    constexpr int DimsPerLane = HEAD_DIM / Wave;
++    constexpr Acc scale = static_cast<Acc>(0.08838834764831844055);
++    const int token = blockIdx.x;
++    const int head = blockIdx.y;
++    const int lane = threadIdx.x;
++    const int kv_head = head / GQA_RATIO;
++    const int query_pos = decode ? decode->pos : pos_start + token;
++    const int keys = decode ? decode->kv_len_global : query_pos + 1;
++    const int last_key = min(keys, cache.cap);
++    const int dim_base = lane * DimsPerLane;
++    const size_t qr = static_cast<size_t>(token) * N_HEAD + head;
++    const size_t kv_base = static_cast<size_t>(kv_head) * cache.cap;
++
++    Acc query[DimsPerLane];
++    Acc value_sum[DimsPerLane] = {};
++    #pragma unroll
++    for (int i = 0; i < DimsPerLane; ++i) {
++        query[i] = q[qr * HEAD_DIM + dim_base + i];
++    }
++    // The sink is an extra softmax logit whose value vector is zero.
++    Acc peak = sinks[static_cast<size_t>(token) * sink_stride + head];
++    Acc denominator = 1;
++    for (int key = 0; key < last_key; ++key) {
++        const int key_pos = cache.k_pos[key];
++        if (key_pos < 0 || key_pos > query_pos) {
++            continue;
++        }
++        const size_t row = kv_base + key;
++        Acc dot = 0;
++        #pragma unroll
++        for (int i = 0; i < DimsPerLane; ++i) {
++            dot += query[i] * reference_kv_value<Format, Acc>(cache.k_qs, cache.k_d, row, dim_base + i);
++        }
++        #pragma unroll
++        for (int delta = Wave / 2; delta > 0; delta /= 2) {
++            dot += __shfl_xor(dot, delta, Wave);
++        }
++        const int distance = query_pos - key_pos;
++        const Acc bias = distance < N_REL_EXTENT ? rel_table[qr * N_REL_EXTENT + distance] : 0;
++        const Acc score = dot * scale + bias;
++        const Acc next_peak = peak > score ? peak : score;
++        const Acc carry = reference_exp(peak - next_peak);
++        const Acc weight = reference_exp(score - next_peak);
++        denominator = denominator * carry + weight;
++        #pragma unroll
++        for (int i = 0; i < DimsPerLane; ++i) {
++            const Acc value = reference_kv_value<Format, Acc>(cache.v_qs, cache.v_d, row, dim_base + i);
++            value_sum[i] = value_sum[i] * carry + value * weight;
++        }
++        peak = next_peak;
++    }
++
++    // Inverse normalized Hadamard: four intra-lane coordinates, then 32 lanes.
++    #pragma unroll
++    for (int step = 1; step < DimsPerLane; step *= 2) {
++        #pragma unroll
++        for (int low = 0; low < DimsPerLane; ++low) {
++            if (!(low & step)) {
++                const Acc a = value_sum[low];
++                const Acc b = value_sum[low + step];
++                value_sum[low] = a + b;
++                value_sum[low + step] = a - b;
++            }
++        }
++    }
++    #pragma unroll
++    for (int step = 1; step < Wave; step *= 2) {
++        #pragma unroll
++        for (int i = 0; i < DimsPerLane; ++i) {
++            const Acc other = __shfl_xor(value_sum[i], step, Wave);
++            value_sum[i] = lane & step ? other - value_sum[i] : value_sum[i] + other;
++        }
++    }
++    #pragma unroll
++    for (int i = 0; i < DimsPerLane; ++i) {
++        const int dim = dim_base + i;
++        Acc value = value_sum[i] * (scale / denominator);
++        if (gate) {
++            const Acc g = gate[static_cast<size_t>(token) * gate_stride + head * HEAD_DIM + dim];
++            value /= 1 + reference_exp(-g);
++        }
++        out[qr * HEAD_DIM + dim] = static_cast<float>(value);
++    }
++}
++
++template <typename Acc>
++static void launch_reference_global_attention(
++        const float * q, KVCacheSlot cache, const float * sinks, int sink_stride,
++        const float * rel_table, const float * gate, int gate_stride, float * out,
++        int tokens, int pos_start, const StepMeta * decode, hipStream_t stream) {
++    const dim3 grid(tokens, N_HEAD);
++    const dim3 block(32);
++    auto select = [&](auto format) {
++        constexpr int Format = decltype(format)::value;
++        hipLaunchKernelGGL(HIP_KERNEL_NAME(reference_global_attention<Format, Acc>),
++            grid, block, 0, stream, q, cache, sinks, sink_stride, rel_table, gate,
++            gate_stride, out, pos_start, decode);
++    };
++    if (cache.kv_type == KV_Q4_1) {
++        select(std::integral_constant<int, KV_Q4_1>{});
++    } else if (cache.kv_type == KV_Q5_1) {
++        select(std::integral_constant<int, KV_Q5_1>{});
++    } else {
++        select(std::integral_constant<int, KV_Q8_0>{});
++    }
++}
+--- /dev/null
++++ b/src/router_reference_scratch.hip
+@@ -0,0 +1,67 @@
++// Independent router score oracle. Use the model's weights, biases, and top-k.
++#include "inkling_engine.h"
++
++#include <cmath>
++
++namespace inkling {
++namespace {
++
++__global__ void reference_router(
++        const float * norm, const __half * weights, const float * bias,
++        int32_t * ids, float * coeffs, bool round_input_to_half) {
++    constexpr int Wave = 32;
++    constexpr int Waves = 8;
++    const int lane = threadIdx.x % Wave;
++    const int wave = threadIdx.x / Wave;
++    const int token = blockIdx.x;
++    const float * row = norm + static_cast<size_t>(token) * N_EMBD;
++    __shared__ double probability[N_EXPERT];
++    __shared__ double score[N_EXPERT];
++    for (int expert = wave; expert < N_EXPERT; expert += Waves) {
++        const __half * w = weights + static_cast<size_t>(expert) * N_EMBD;
++        double dot = 0;
++        for (int dim = lane; dim < N_EMBD; dim += Wave) {
++            const float x = round_input_to_half ? __half2float(__float2half_rn(row[dim])) : row[dim];
++            dot += static_cast<double>(x) * __half2float(w[dim]);
++        }
++        for (int delta = Wave / 2; delta > 0; delta /= 2) {
++            dot += __shfl_xor(dot, delta, Wave);
++        }
++        if (lane == 0) {
++            const double p = 1.0 / (1.0 + exp(-dot));
++            probability[expert] = p;
++            score[expert] = p + (bias ? bias[expert] : 0.0);
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        int selected[TOP_K];
++        double total = 0;
++        for (int rank = 0; rank < TOP_K; ++rank) {
++            int best = 0;
++            for (int expert = 1; expert < N_EXPERT; ++expert) {
++                if (score[expert] > score[best]) {
++                    best = expert;
++                }
++            }
++            score[best] = -INFINITY;
++            selected[rank] = best;
++            total += probability[best];
++        }
++        const double normalization = EXPERT_W_SCALE / (total + EXPERT_NORM_EPS);
++        for (int rank = 0; rank < TOP_K; ++rank) {
++            ids[token * TOP_K + rank] = selected[rank];
++            coeffs[token * TOP_K + rank] = static_cast<float>(normalization * probability[selected[rank]]);
++        }
++    }
++}
++
++} // namespace
++
++void launch_reference_router(const float * norm, const __half * weights, const float * bias,
++        int32_t * ids, float * coeffs, int tokens, bool round_input_to_half, hipStream_t stream) {
++    hipLaunchKernelGGL(reference_router, dim3(tokens), dim3(256), 0, stream,
++                      norm, weights, bias, ids, coeffs, round_input_to_half);
++}
++
++} // namespace inkling

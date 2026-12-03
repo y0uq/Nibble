@@ -1,0 +1,45 @@
+--- src/kernels_core.hip
++++ src/kernels_core.hip
+@@ -1612,6 +1612,15 @@
+            ((uint32_t)(q3 & 0xF) << 24);
+ }
+
++static __device__ __forceinline__ int round_q5_to_stored_grid(float x, float d, float m, float inv_d) {
++    if (d == 0.0f) return 0;
++    const int lower = min(30, max(0, __float2int_rd((x - m) * inv_d)));
++    // Decide near-ties in the input's units, before reciprocal multiplication
++    // can round the two sides of the midpoint to the same float.
++    const float midpoint = fmaf(d, (float)lower + 0.5f, m);
++    return lower + (x > midpoint || (x == midpoint && (lower & 1)));
++}
++
+ // Quantizes 128 FWHT-rotated floats (4 contiguous floats per lane across Wave32) directly into
+ // Head-major SoA KV. Q4_1 and Q5_1 use unsigned codes and __half2(d, min).
+ // Word-interleaved 4-bit packing (Option C): each uint32_t holds 8 consecutive elements:
+@@ -1659,10 +1668,22 @@
+         const float d_q  = span * (q5 ? (1.0f / 31.0f) : (1.0f / 15.0f));
+         const float id_q = (span > 0.0f) ? ((float)max_code / span) : 0.0f;
+
+-        const int q0 = min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
+-        const int q1 = min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
+-        const int q2 = min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
+-        const int q3 = min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
++        int q0, q1, q2, q3;
++        if (q5 && !is_v) {
++            // Round against the levels represented by the actual FP16 metadata.
++            const float stored_d = __half2float(__float2half(d_q));
++            const float stored_m = __half2float(__float2half(vmin));
++            const float inv_d = stored_d > 0.0f ? 1.0f / stored_d : 0.0f;
++            q0 = round_q5_to_stored_grid(v.x, stored_d, stored_m, inv_d);
++            q1 = round_q5_to_stored_grid(v.y, stored_d, stored_m, inv_d);
++            q2 = round_q5_to_stored_grid(v.z, stored_d, stored_m, inv_d);
++            q3 = round_q5_to_stored_grid(v.w, stored_d, stored_m, inv_d);
++        } else {
++            q0 = min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
++            q1 = min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
++            q2 = min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
++            q3 = min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
++        }
+
+         int8_t * row = dst_qs + head_slot * (q5 ? KV_Q5_1_QS_BYTES : HEAD_DIM / 2);
+         const uint32_t lo4 = pack_u4x4_lo(q0, q1, q2, q3);

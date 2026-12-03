@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #include "inkling_engine.h"
 
 #include <algorithm>
@@ -14,6 +16,12 @@ namespace {
 constexpr float LOG2E = 1.44269504088896340736f;
 
 typedef uint32_t v4u __attribute__((ext_vector_type(4)));
+
+template <int KV_FMT>
+constexpr bool KV_AFFINE = KV_FMT == KV_Q4_1 || KV_FMT == KV_Q5_1;
+
+template <int KV_FMT>
+constexpr uint32_t KV_NIBBLE_STRIDE = KV_FMT == KV_Q5_1 ? KV_Q5_1_QS_BYTES : HEAD_DIM / 2;
 
 [[maybe_unused]] static __device__ __forceinline__ __half2 h2_of(uint32_t u) {
     return __builtin_bit_cast(__half2, u);
@@ -34,7 +42,7 @@ static __device__ __forceinline__ void i8x4_to_h2x2(uint32_t w, __half2 & h01, _
 #endif
 }
 
-template <bool SIGNED_Q4_0>
+template <bool SIGNED_Q4_0, uint32_t MASK = 0xFu>
 static __device__ __forceinline__ void u4x4_to_h2x2(uint32_t nibs, __half2 & h01, __half2 & h23) {
 #if NIB_ARCH_RDNA
     constexpr uint32_t BIAS_H2 = SIGNED_Q4_0 ? 0x64086408u : 0x64006400u;
@@ -42,13 +50,24 @@ static __device__ __forceinline__ void u4x4_to_h2x2(uint32_t nibs, __half2 & h01
     h23 = __hsub2(h2_of(__builtin_amdgcn_perm(0x64646464u, nibs, 0x04030402u)), h2_of(BIAS_H2));
 #else
     const float bias = SIGNED_Q4_0 ? 8.0f : 0.0f;
-    const float f0 = (float)( nibs        & 0xF) - bias;
-    const float f1 = (float)((nibs >>  8) & 0xF) - bias;
-    const float f2 = (float)((nibs >> 16) & 0xF) - bias;
-    const float f3 = (float)((nibs >> 24) & 0xF) - bias;
+    const float f0 = (float)( nibs        & MASK) - bias;
+    const float f1 = (float)((nibs >>  8) & MASK) - bias;
+    const float f2 = (float)((nibs >> 16) & MASK) - bias;
+    const float f3 = (float)((nibs >> 24) & MASK) - bias;
     h01 = __floats2half2_rn(f0, f1);
     h23 = __floats2half2_rn(f2, f3);
 #endif
+}
+
+template <int KV_FMT>
+static __device__ __forceinline__ void unpack_nibbles(
+        uint32_t word, int half, uint32_t high, __half2 & h01, __half2 & h23) {
+    uint32_t codes = (word >> (4 * half)) & 0x0F0F0F0Fu;
+    if constexpr (KV_FMT == KV_Q5_1) {
+        // Spread four adjacent high bits into bit four of the four code bytes.
+        codes |= ((((high >> (4 * half)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4;
+    }
+    u4x4_to_h2x2<KV_FMT == KV_Q4_0, KV_FMT == KV_Q5_1 ? 0x1Fu : 0xFu>(codes, h01, h23);
 }
 
 static __device__ __forceinline__ void wave32_fa_fwht128_4(
@@ -152,7 +171,7 @@ static __global__ void inkling_fa_decode_kernel(
                 fv.z * Q_SCALE_LOG2,
                 fv.w * Q_SCALE_LOG2);
             smem.q.q4[warp][q_b * 9 + q_i] = qs4;
-            if constexpr (KV_FMT == KV_Q4_1) {
+            if constexpr (KV_AFFINE<KV_FMT>) {
                 float s32 = (qs4.x + qs4.y) + (qs4.z + qs4.w);
                 s32 += __shfl_xor(s32, 4, 8);
                 s32 += __shfl_xor(s32, 2, 8);
@@ -188,6 +207,7 @@ static __global__ void inkling_fa_decode_kernel(
             int32_t kp_val = -1;
             __half d_kh = __float2half(0.0f);
             __half2 dm_kh = h2_of(0u);
+            uint32_t k_high = 0;
             v4u u0 = {0, 0, 0, 0}, u1 = {0, 0, 0, 0};
             const size_t head_base = (size_t)h_kv * (size_t)kv_slot.cap;
             if (in_range) {
@@ -204,12 +224,16 @@ static __global__ void inkling_fa_decode_kernel(
                         u1 = *(const v4u *)(k_ptr + 16);
                     }
                 } else {
-                    if constexpr (KV_FMT == KV_Q4_1) {
+                    if constexpr (KV_AFFINE<KV_FMT>) {
                         dm_kh = __ldg(&((const __half2 *)kv_slot.k_d)[head_slot * 4 + blk]);
                     } else {
                         d_kh = __ldg(&kv_slot.k_d[head_slot * 4 + blk]);
                     }
-                    const int8_t * k_ptr = kv_slot.k_qs + head_slot * (D / 2) + blk * 16;
+                    const int8_t * k_row = kv_slot.k_qs + head_slot * KV_NIBBLE_STRIDE<KV_FMT>;
+                    const int8_t * k_ptr = k_row + blk * 16;
+                    if constexpr (KV_FMT == KV_Q5_1) {
+                        k_high = __builtin_nontemporal_load((const uint32_t *)(k_row + D / 2) + blk);
+                    }
                     if constexpr (!IS_SWA) {
                         u0 = __builtin_nontemporal_load((const v4u *)k_ptr);
                     } else {
@@ -254,7 +278,7 @@ static __global__ void inkling_fa_decode_kernel(
                     #pragma unroll
                     for (int p = 0; p < 4; ++p) {
                         const size_t v_slot = base_slot + (size_t)(2 * p + v_odd_lane);
-                        const uint32_t * vp = ((const uint32_t *)(kv_slot.v_qs + v_slot * (D / 2))) + v_half_lane;
+                        const uint32_t * vp = ((const uint32_t *)(kv_slot.v_qs + v_slot * KV_NIBBLE_STRIDE<KV_FMT>)) + v_half_lane;
                         if constexpr (!IS_SWA) {
                             vq4[p] = __builtin_nontemporal_load(vp);
                         } else {
@@ -285,7 +309,7 @@ static __global__ void inkling_fa_decode_kernel(
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         __half2 kh01, kh23;
-                        u4x4_to_h2x2<KV_FMT == KV_Q4_0>(ku[i] & 0x0F0F0F0Fu, kh01, kh23);
+                        unpack_nibbles<KV_FMT>(ku[i], 0, k_high >> (8 * i), kh01, kh23);
                         #pragma unroll
                         for (int g = 0; g < GQA; ++g) {
                             const float4 qv0 = smem.q.q4[g][q4_off + 2 * i + 0];
@@ -294,7 +318,7 @@ static __global__ void inkling_fa_decode_kernel(
                             sc_k[g] = fmaf(__low2float(kh23),  qv0.z, sc_k[g]);
                             sc_k[g] = fmaf(__high2float(kh23), qv0.w, sc_k[g]);
                         }
-                        u4x4_to_h2x2<KV_FMT == KV_Q4_0>((ku[i] >> 4) & 0x0F0F0F0Fu, kh01, kh23);
+                        unpack_nibbles<KV_FMT>(ku[i], 1, k_high >> (8 * i), kh01, kh23);
                         #pragma unroll
                         for (int g = 0; g < GQA; ++g) {
                             const float4 qv1 = smem.q.q4[g][q4_off + 2 * i + 1];
@@ -307,7 +331,7 @@ static __global__ void inkling_fa_decode_kernel(
                 }
                 #pragma unroll
                 for (int g = 0; g < GQA; ++g) {
-                    float p = (KV_FMT == KV_Q4_1)
+                    float p = (KV_AFFINE<KV_FMT>)
                         ? fmaf(sc_k[g], __low2float(dm_kh), __high2float(dm_kh) * smem.q.q_sum[g][blk])
                         : (sc_k[g] * __half2float(d_kh));
                     p += __shfl_xor(p, 1, 32);
@@ -379,7 +403,12 @@ static __global__ void inkling_fa_decode_kernel(
                         }
                     }
                 } else {
-                    if constexpr (KV_FMT == KV_Q4_1) {
+                    uint32_t v_high_lane = 0;
+                    if constexpr (KV_FMT == KV_Q5_1) {
+                        const int8_t * v_row = kv_slot.v_qs + (base_slot + (lane >> 2)) * KV_Q5_1_QS_BYTES;
+                        v_high_lane = __builtin_nontemporal_load((const uint32_t *)(v_row + D / 2) + (lane & 3));
+                    }
+                    if constexpr (KV_AFFINE<KV_FMT>) {
                         vd_u_lane = __ldg(&((const uint32_t *)kv_slot.v_d)[base_slot * 4 + lane]);
                     }
                     #pragma unroll
@@ -390,10 +419,13 @@ static __global__ void inkling_fa_decode_kernel(
                         for (int s = 0; s < 2; ++s) {
                             const int kk = 2 * p + s;
                             const uint32_t w_cur = (((lane ^ s) & 1) ? w_ot : w_me);
-                            const uint32_t nibs = ((lane & 1) ? (w_cur >> 4) : w_cur) & 0x0F0F0F0Fu;
+                            uint32_t high = 0;
+                            if constexpr (KV_FMT == KV_Q5_1) {
+                                high = __shfl(v_high_lane, kk * 4 + v_blk, 32) >> (8 * ((lane & 7) >> 1));
+                            }
                             __half2 vh01, vh23;
-                            u4x4_to_h2x2<KV_FMT == KV_Q4_0>(nibs, vh01, vh23);
-                            if constexpr (KV_FMT == KV_Q4_1) {
+                            unpack_nibbles<KV_FMT>(w_cur, lane & 1, high, vh01, vh23);
+                            if constexpr (KV_AFFINE<KV_FMT>) {
                                 const __half2 dm_v = h2_of(__shfl(vd_u_lane, kk * 4 + v_blk, 32));
                                 #pragma unroll
                                 for (int g = 0; g < GQA; ++g) {
@@ -443,7 +475,7 @@ static __global__ void inkling_fa_decode_kernel(
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             __half2 kh01, kh23;
-                            u4x4_to_h2x2<KV_FMT == KV_Q4_0>(ku[i] & 0x0F0F0F0Fu, kh01, kh23);
+                            unpack_nibbles<KV_FMT>(ku[i], 0, k_high >> (8 * i), kh01, kh23);
                             #pragma unroll
                             for (int g = 0; g < GQA; ++g) {
                                 const float4 qv0 = smem.q.q4[g][q4_off + 2 * i + 0];
@@ -452,7 +484,7 @@ static __global__ void inkling_fa_decode_kernel(
                                 sc_k[g] = fmaf(__low2float(kh23),  qv0.z, sc_k[g]);
                                 sc_k[g] = fmaf(__high2float(kh23), qv0.w, sc_k[g]);
                             }
-                            u4x4_to_h2x2<KV_FMT == KV_Q4_0>((ku[i] >> 4) & 0x0F0F0F0Fu, kh01, kh23);
+                            unpack_nibbles<KV_FMT>(ku[i], 1, k_high >> (8 * i), kh01, kh23);
                             #pragma unroll
                             for (int g = 0; g < GQA; ++g) {
                                 const float4 qv1 = smem.q.q4[g][q4_off + 2 * i + 1];
@@ -463,11 +495,11 @@ static __global__ void inkling_fa_decode_kernel(
                             }
                         }
                     }
-                    const float d_k = (KV_FMT == KV_Q4_1) ? __low2float(dm_kh) : __half2float(d_kh);
-                    const float m_k = (KV_FMT == KV_Q4_1) ? __high2float(dm_kh) : 0.0f;
+                    const float d_k = (KV_AFFINE<KV_FMT>) ? __low2float(dm_kh) : __half2float(d_kh);
+                    const float m_k = (KV_AFFINE<KV_FMT>) ? __high2float(dm_kh) : 0.0f;
                     #pragma unroll
                     for (int g = 0; g < GQA; ++g) {
-                        sc_k[g] = (KV_FMT == KV_Q4_1)
+                        sc_k[g] = (KV_AFFINE<KV_FMT>)
                             ? fmaf(sc_k[g], d_k, m_k * smem.q.q_sum[g][blk])
                             : (sc_k[g] * d_k);
                     }
@@ -545,10 +577,14 @@ static __global__ void inkling_fa_decode_kernel(
                             o_reg[g][3] = fmaf(__high2float(vh23), w_dv, o_reg[g][3]);
                         }
                     } else {
-                        const uint32_t w = *((const uint32_t *)(kv_slot.v_qs + head_slot * (D / 2)) + (lane >> 1));
-                        const uint32_t nibs = ((lane & 1) ? (w >> 4) : w) & 0x0F0F0F0Fu;
-                        u4x4_to_h2x2<KV_FMT == KV_Q4_0>(nibs, vh01, vh23);
-                        if constexpr (KV_FMT == KV_Q4_1) {
+                        const int8_t * v_row = kv_slot.v_qs + head_slot * KV_NIBBLE_STRIDE<KV_FMT>;
+                        const uint32_t w = *((const uint32_t *)v_row + (lane >> 1));
+                        uint32_t high = 0;
+                        if constexpr (KV_FMT == KV_Q5_1) {
+                            high = ((const uint32_t *)(v_row + D / 2))[v_blk] >> (8 * ((lane & 7) >> 1));
+                        }
+                        unpack_nibbles<KV_FMT>(w, lane & 1, high, vh01, vh23);
+                        if constexpr (KV_AFFINE<KV_FMT>) {
                             const __half2 dm_v = __ldg(&((const __half2 *)kv_slot.v_d)[head_slot * 4 + v_blk]);
                             const float d_v = __low2float(dm_v);
                             const float m_v = __high2float(dm_v);
@@ -1066,18 +1102,17 @@ static __device__ __forceinline__ void dequant_16i8_to_8h2(
     }
 }
 
-static __device__ __forceinline__ void dequant_16q4_1_to_8h2(
-        uint2 qv, __half2 dm_h, uint32_t out_h2[8]) {
+template <int KV_FMT>
+static __device__ __forceinline__ void dequant_16_affine_to_8h2(
+        uint2 qv, uint32_t high, __half2 dm_h, uint32_t out_h2[8]) {
     const __half2 d2 = __half2half2(__low2half(dm_h));
     const __half2 m2 = __half2half2(__high2half(dm_h));
     const uint32_t words[2] = { qv.x, qv.y };
     #pragma unroll
     for (int w = 0; w < 2; ++w) {
-        const uint32_t lo =  words[w]       & 0x0F0F0F0Fu;
-        const uint32_t hi = (words[w] >> 4) & 0x0F0F0F0Fu;
         __half2 h01, h23, h45, h67;
-        u4x4_to_h2x2<false>(lo, h01, h23);
-        u4x4_to_h2x2<false>(hi, h45, h67);
+        unpack_nibbles<KV_FMT>(words[w], 0, high >> (8 * w), h01, h23);
+        unpack_nibbles<KV_FMT>(words[w], 1, high >> (8 * w), h45, h67);
         out_h2[4 * w + 0] = bits_of(__hfma2(h01, d2, m2));
         out_h2[4 * w + 1] = bits_of(__hfma2(h23, d2, m2));
         out_h2[4 * w + 2] = bits_of(__hfma2(h45, d2, m2));
@@ -1104,6 +1139,15 @@ static __device__ __forceinline__ void dequant_16q4_0_to_8h2(
 }
 
 template <int KV_FMT>
+static __device__ __forceinline__ uint32_t load_kv_high16(const int8_t * tile, int token, int half_block) {
+    if constexpr (KV_FMT == KV_Q5_1) {
+        const int8_t * row = tile + (uint32_t)token * KV_Q5_1_QS_BYTES;
+        return ((const uint32_t *)(row + HEAD_DIM / 2))[half_block >> 1] >> (16 * (half_block & 1));
+    }
+    return 0;
+}
+
+template <int KV_FMT>
 static __device__ __forceinline__ void load_dequant_16_kv(
         const int8_t * tile_qs, const __half * tile_d, int rel_j, int l_c16, uint32_t out_h2[8]) {
     const uint32_t d_off = (uint32_t)rel_j * 4 + (uint32_t)(l_c16 >> 1);
@@ -1112,11 +1156,11 @@ static __device__ __forceinline__ void load_dequant_16_kv(
         const __half d_h = __ldg(tile_d + d_off);
         const uint4  qv  = *(const uint4 *)(tile_qs + qs_off);
         dequant_16i8_to_8h2(qv, d_h, out_h2);
-    } else if constexpr (KV_FMT == KV_Q4_1) {
-        const uint32_t qs_off = (uint32_t)rel_j * (HEAD_DIM / 2) + (uint32_t)l_c16 * 8;
+    } else if constexpr (KV_AFFINE<KV_FMT>) {
+        const uint32_t qs_off = (uint32_t)rel_j * KV_NIBBLE_STRIDE<KV_FMT> + (uint32_t)l_c16 * 8;
         const __half2 dm_h = __ldg(((const __half2 *)tile_d) + d_off);
         const uint2   qv   = *(const uint2 *)(tile_qs + qs_off);
-        dequant_16q4_1_to_8h2(qv, dm_h, out_h2);
+        dequant_16_affine_to_8h2<KV_FMT>(qv, load_kv_high16<KV_FMT>(tile_qs, rel_j, l_c16), dm_h, out_h2);
     } else {
         const uint32_t qs_off = (uint32_t)rel_j * (HEAD_DIM / 2) + (uint32_t)l_c16 * 8;
         const __half d_h = __ldg(tile_d + d_off);
@@ -1430,13 +1474,14 @@ static __global__ void inkling_fa_prefill_gqa_wmma_kernel(
         // Cooperatively load/commit K (coalesced global loads with 32-bit offsets)
         // When N_CHUNKS == NWARPS (12 warps, BC=48), also issue V global loads here so K and V DRAM loads overlap,
         // and V remains in flight across K dequant, K LDS write, s_barrier, and the 24 K*Q^T WMMAs!
-        constexpr uint32_t QS_STRIDE = (KV_FMT == KV_Q8_0) ? (uint32_t)D : (uint32_t)(D / 2);
-        constexpr uint32_t D_STRIDE  = (KV_FMT == KV_Q4_1) ? 8u : 4u;
+        constexpr uint32_t QS_STRIDE = KV_FMT == KV_Q8_0 ? D : KV_NIBBLE_STRIDE<KV_FMT>;
+        constexpr uint32_t D_STRIDE  = KV_AFFINE<KV_FMT> ? 8u : 4u;
         const int8_t * tile_v_qs = kv_slot.v_qs + tile_slot_base * QS_STRIDE;
         const __half * tile_v_d  = kv_slot.v_d  + tile_slot_base * D_STRIDE;
         uint4    vq_pf0   = {0, 0, 0, 0};
         uint2    vq_pf0_4 = {0, 0};
         uint32_t dv_pf0   = 0;
+        uint32_t vh_pf0   = 0;
         {
             const int8_t * tile_k_qs = kv_slot.k_qs + tile_slot_base * QS_STRIDE;
             const __half * tile_k_d  = kv_slot.k_d  + tile_slot_base * D_STRIDE;
@@ -1454,13 +1499,14 @@ static __global__ void inkling_fa_prefill_gqa_wmma_kernel(
                         dv_pf0 = (uint32_t)*(const uint16_t *)(tile_v_d + d_off);
                         vq_pf0 = *(const uint4 *)(tile_v_qs + qs_off);
                         dequant_16i8_to_8h2(kq0, dk0, kh2);
-                    } else if constexpr (KV_FMT == KV_Q4_1) {
-                        const uint32_t qs_off = (uint32_t)rel0 * (D / 2) + (uint32_t)l_c16 * 8;
+                    } else if constexpr (KV_AFFINE<KV_FMT>) {
+                        const uint32_t qs_off = (uint32_t)rel0 * QS_STRIDE + (uint32_t)l_c16 * 8;
                         const __half2 dm_k0 = __ldg(((const __half2 *)tile_k_d) + d_off);
                         const uint2   kq0   = *(const uint2 *)(tile_k_qs + qs_off);
                         dv_pf0   = *(const uint32_t *)(((const __half2 *)tile_v_d) + d_off);
                         vq_pf0_4 = *(const uint2 *)(tile_v_qs + qs_off);
-                        dequant_16q4_1_to_8h2(kq0, dm_k0, kh2);
+                        vh_pf0 = load_kv_high16<KV_FMT>(tile_v_qs, rel0, l_c16);
+                        dequant_16_affine_to_8h2<KV_FMT>(kq0, load_kv_high16<KV_FMT>(tile_k_qs, rel0, l_c16), dm_k0, kh2);
                     } else {
                         const uint32_t qs_off = (uint32_t)rel0 * (D / 2) + (uint32_t)l_c16 * 8;
                         const __half dk0 = __ldg(tile_k_d + d_off);
@@ -1576,9 +1622,12 @@ static __global__ void inkling_fa_prefill_gqa_wmma_kernel(
                         asm volatile("" : "+v"(vq_pf0.x), "+v"(vq_pf0.y), "+v"(vq_pf0.z), "+v"(vq_pf0.w), "+v"(dv_pf0));
                         const __half dv_h = __builtin_bit_cast(__half, (uint16_t)dv_pf0);
                         dequant_16i8_to_8h2(vq_pf0, dv_h, vh2);
-                    } else if constexpr (KV_FMT == KV_Q4_1) {
+                    } else if constexpr (KV_AFFINE<KV_FMT>) {
                         asm volatile("" : "+v"(vq_pf0_4.x), "+v"(vq_pf0_4.y), "+v"(dv_pf0));
-                        dequant_16q4_1_to_8h2(vq_pf0_4, h2_of(dv_pf0), vh2);
+                        if constexpr (KV_FMT == KV_Q5_1) {
+                            asm volatile("" : "+v"(vh_pf0));
+                        }
+                        dequant_16_affine_to_8h2<KV_FMT>(vq_pf0_4, vh_pf0, h2_of(dv_pf0), vh2);
                     } else {
                         asm volatile("" : "+v"(vq_pf0_4.x), "+v"(vq_pf0_4.y), "+v"(dv_pf0));
                         const __half dv_h = __builtin_bit_cast(__half, (uint16_t)dv_pf0);
@@ -1960,28 +2009,32 @@ void launch_fa_relbias(
 
         auto launch_prefill = [&](auto kv_tag) {
             constexpr int KV_FMT = decltype(kv_tag)::value;
-            if (is_swa) {
-                constexpr int NWARPS_SWA = 6;
-                constexpr int Br_SWA     = (NWARPS_SWA / GQA_RATIO) * 16;
-                const dim3 grid((n_tokens + Br_SWA - 1) / Br_SWA, N_HEAD_KV, split_k);
-                const dim3 block(32, NWARPS_SWA, 1);
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_prefill_gqa_wmma_kernel<NWARPS_SWA, BC, true, KV_FMT>),
-                    grid, block, 0, stream,
-                    q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
-                    out, tmp_o, tmp_meta, n_tokens, pos_start, n_kv, split_k);
-            } else {
-                constexpr int NWARPS_GLOB = 12;
-                constexpr int Br_GLOB     = (NWARPS_GLOB / GQA_RATIO) * 16;
-                const dim3 grid((n_tokens + Br_GLOB - 1) / Br_GLOB, N_HEAD_KV, split_k);
-                const dim3 block(32, NWARPS_GLOB, 1);
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_prefill_gqa_wmma_kernel<NWARPS_GLOB, BC, false, KV_FMT>),
-                    grid, block, 0, stream,
-                    q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
-                    out, tmp_o, tmp_meta, n_tokens, pos_start, n_kv, split_k);
+            if constexpr (KV_FMT != KV_Q5_1) {
+                if (is_swa) {
+                    constexpr int NWARPS_SWA = 6;
+                    constexpr int Br_SWA     = (NWARPS_SWA / GQA_RATIO) * 16;
+                    const dim3 grid((n_tokens + Br_SWA - 1) / Br_SWA, N_HEAD_KV, split_k);
+                    const dim3 block(32, NWARPS_SWA, 1);
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_prefill_gqa_wmma_kernel<NWARPS_SWA, BC, true, KV_FMT>),
+                        grid, block, 0, stream,
+                        q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
+                        out, tmp_o, tmp_meta, n_tokens, pos_start, n_kv, split_k);
+                    return;
+                }
             }
+            constexpr int NWARPS_GLOB = 12;
+            constexpr int Br_GLOB     = (NWARPS_GLOB / GQA_RATIO) * 16;
+            const dim3 grid((n_tokens + Br_GLOB - 1) / Br_GLOB, N_HEAD_KV, split_k);
+            const dim3 block(32, NWARPS_GLOB, 1);
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_prefill_gqa_wmma_kernel<NWARPS_GLOB, BC, false, KV_FMT>),
+                grid, block, 0, stream,
+                q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
+                out, tmp_o, tmp_meta, n_tokens, pos_start, n_kv, split_k);
         };
         if (kv_slot.kv_type == KV_Q4_1) {
             launch_prefill(std::integral_constant<int, KV_Q4_1>{});
+        } else if (kv_slot.kv_type == KV_Q5_1) {
+            launch_prefill(std::integral_constant<int, KV_Q5_1>{});
         } else if (kv_slot.kv_type == KV_Q4_0) {
             launch_prefill(std::integral_constant<int, KV_Q4_0>{});
         } else {
@@ -2019,20 +2072,24 @@ void launch_fa_relbias(
 
     auto launch_decode = [&](auto kv_tag) {
         constexpr int KV_FMT = decltype(kv_tag)::value;
-        if (is_swa) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_decode_kernel<GQA_RATIO, true, KV_FMT>),
-                grid, block, 0, stream,
-                q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
-                out, tmp_o, tmp_meta, n_tokens, pos_start, n_splits, d_meta, effective_fa_done);
-        } else {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_decode_kernel<GQA_RATIO, false, KV_FMT>),
-                grid, block, 0, stream,
-                q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
-                out, tmp_o, tmp_meta, n_tokens, pos_start, n_splits, d_meta, effective_fa_done);
+        if constexpr (KV_FMT != KV_Q5_1) {
+            if (is_swa) {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_decode_kernel<GQA_RATIO, true, KV_FMT>),
+                    grid, block, 0, stream,
+                    q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
+                    out, tmp_o, tmp_meta, n_tokens, pos_start, n_splits, d_meta, effective_fa_done);
+                return;
+            }
         }
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(inkling_fa_decode_kernel<GQA_RATIO, false, KV_FMT>),
+            grid, block, 0, stream,
+            q, kv_slot, sinks_in, sinks_stride, rel_table, qgate_in, qgate_stride,
+            out, tmp_o, tmp_meta, n_tokens, pos_start, n_splits, d_meta, effective_fa_done);
     };
     if (kv_slot.kv_type == KV_Q4_1) {
         launch_decode(std::integral_constant<int, KV_Q4_1>{});
+    } else if (kv_slot.kv_type == KV_Q5_1) {
+        launch_decode(std::integral_constant<int, KV_Q5_1>{});
     } else if (kv_slot.kv_type == KV_Q4_0) {
         launch_decode(std::integral_constant<int, KV_Q4_0>{});
     } else {

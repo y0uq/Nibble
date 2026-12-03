@@ -135,7 +135,8 @@ static void print_usage(const char * argv0) {
         "  --version  Print Nib version and target GPU architecture\n"
         "KV options:\n"
         "  --kv-type        <q8_0|q4_1|q4_0>   set both KV formats unless overridden\n"
-        "  --kv-type-global <q8_0|q4_1|q4_0>   override the global KV format\n"
+        "  --kv-type-global <q8_0|q5_1|q4_1|q4_0> override the global KV format\n"
+        "                               q5_1 requires --slots 1, dense attention, and direct decode\n"
         "  --kv-type-swa    <q8_0|q4_1|q4_0>   override the sliding-window KV format\n"
         "  Each side falls back to --kv-type, then the mode's default.\n"
         "Vision options (vision / serve):\n"
@@ -1225,8 +1226,10 @@ int main(int argc, char ** argv) {
         }
         else if (a == "--no-fp8-prefill") cfg.fp8_prefill = FP8_PREFILL_OFF;
         else if (a == "--kv-type" || a == "--kv-type-global" || a == "--kv-type-swa") {
+            const bool global = a == "--kv-type-global";
+            const char * formats = global ? "q8_0, q5_1, q4_1, or q4_0" : "q8_0, q4_1, or q4_0";
             if (i + 1 == argc || argv[i + 1][0] == '-') {
-                std::fprintf(stderr, "Missing value for %s (expected q8_0, q4_1, or q4_0)\n", a.c_str());
+                std::fprintf(stderr, "Missing value for %s (expected %s)\n", a.c_str(), formats);
                 return 1;
             }
             const std::string kt = argv[++i];
@@ -1234,11 +1237,12 @@ int main(int argc, char ** argv) {
             if (kt == "q8_0") type = KV_Q8_0;
             else if (kt == "q4_1") type = KV_Q4_1;
             else if (kt == "q4_0") type = KV_Q4_0;
+            else if (global && kt == "q5_1") type = KV_Q5_1;
             else {
-                std::fprintf(stderr, "Unknown %s '%s' (expected q8_0, q4_1, or q4_0)\n", a.c_str(), kt.c_str());
+                std::fprintf(stderr, "Unknown %s '%s' (expected %s)\n", a.c_str(), kt.c_str(), formats);
                 return 1;
             }
-            if (a == "--kv-type-global") kv_type_global = type;
+            if (global) kv_type_global = type;
             else if (a == "--kv-type-swa") kv_type_swa = type;
             else kv_type = type;
         }
@@ -1407,6 +1411,12 @@ int main(int argc, char ** argv) {
 
     if (mode == "serve" && !explicit_slots) {
         cfg.n_slots = 4; // Default: 4 concurrent slots (65,536 ctx/slot when concurrent, 262k solo)
+    }
+
+    if (cfg.kv_type_global == KV_Q5_1 &&
+        (cfg.n_slots != 1 || cfg.sparse_pages != 0 || !mtp_path.empty() || cfg.verify_batch != 0)) {
+        std::fprintf(stderr, "--kv-type-global q5_1 requires --slots 1, --sparse-pages 0 and direct decode\n");
+        return 1;
     }
 
     if (!mtp_path.empty() && cfg.verify_batch == 0 && !explicit_no_verify_batch) {

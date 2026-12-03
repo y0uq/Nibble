@@ -1,0 +1,92 @@
+diff --git a/src/kernels_core.hip b/build/q5-fidelity-src/src/kernels_core.hip
+index 6bd585c..5d19c1f 100644
+--- a/src/kernels_core.hip
++++ b/build/q5-fidelity-src/src/kernels_core.hip
+@@ -1617,7 +1617,8 @@ static __device__ __forceinline__ uint32_t pack_u4x4_lo(int q0, int q1, int q2,
+ // Word-interleaved 4-bit packing (Option C): each uint32_t holds 8 consecutive elements:
+ //   low nibbles of bytes 0..3 = elements 0..3, high nibbles of bytes 0..3 = elements 4..7.
+ static __device__ __forceinline__ void store_kv_quantized(
+-        float4 v, const KVCacheSlot & kv_slot, bool is_v, int h, int idx, int lane) {
++        float4 v, const KVCacheSlot & kv_slot, bool is_v, int h, int idx, int lane,
++        int diagnostic_q4_mask = 0) {
+     int8_t * dst_qs = is_v ? kv_slot.v_qs : kv_slot.k_qs;
+     __half * dst_d  = is_v ? kv_slot.v_d  : kv_slot.k_d;
+     const size_t head_slot = (size_t)h * (size_t)kv_slot.cap + (size_t)idx;
+@@ -1645,7 +1646,8 @@ static __device__ __forceinline__ void store_kv_quantized(
+         }
+     } else if (kv_slot.kv_type == KV_Q4_1 || kv_slot.kv_type == KV_Q5_1) {
+         const bool q5 = kv_slot.kv_type == KV_Q5_1;
+-        const int max_code = q5 ? 31 : 15;
++        const bool encode_q4_levels = q5 && (diagnostic_q4_mask & (is_v ? 2 : 1));
++        const int max_code = q5 && !encode_q4_levels ? 31 : 15;
+         float vmin = fminf(fminf(v.x, v.y), fminf(v.z, v.w));
+         float vmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+         vmin = fminf(vmin, __shfl_xor(vmin, 4, 8));
+@@ -1656,13 +1658,14 @@ static __device__ __forceinline__ void store_kv_quantized(
+         vmax = fmaxf(vmax, __shfl_xor(vmax, 1, 8));
+
+         const float span = vmax - vmin;
+-        const float d_q  = span * (q5 ? (1.0f / 31.0f) : (1.0f / 15.0f));
++        const float d_q  = span * (max_code == 31 ? (1.0f / 31.0f) : (1.0f / 15.0f));
+         const float id_q = (span > 0.0f) ? ((float)max_code / span) : 0.0f;
+
+-        const int q0 = min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
+-        const int q1 = min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
+-        const int q2 = min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
+-        const int q3 = min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
++        const int code_multiplier = encode_q4_levels ? 2 : 1;
++        const int q0 = code_multiplier * min(max_code, max(0, __float2int_rn((v.x - vmin) * id_q)));
++        const int q1 = code_multiplier * min(max_code, max(0, __float2int_rn((v.y - vmin) * id_q)));
++        const int q2 = code_multiplier * min(max_code, max(0, __float2int_rn((v.z - vmin) * id_q)));
++        const int q3 = code_multiplier * min(max_code, max(0, __float2int_rn((v.w - vmin) * id_q)));
+
+         int8_t * row = dst_qs + head_slot * (q5 ? KV_Q5_1_QS_BYTES : HEAD_DIM / 2);
+         const uint32_t lo4 = pack_u4x4_lo(q0, q1, q2, q3);
+@@ -1681,7 +1684,8 @@ static __device__ __forceinline__ void store_kv_quantized(
+             }
+         }
+         if (sub == 0) {
+-            ((__half2 *)dst_d)[head_slot * 4 + grp] = __floats2half2_rn(d_q, vmin);
++            const float d = encode_q4_levels ? __half2float(__float2half_rn(d_q)) * 0.5f : d_q;
++            ((__half2 *)dst_d)[head_slot * 4 + grp] = __floats2half2_rn(d, vmin);
+         }
+     } else {
+         // KV_Q4_0: symmetric signed 4-bit [-8..+7] stored biased +8 in [0..15]
+@@ -1844,7 +1848,8 @@ static __global__ void sconv_kv_dual_prefill_kernel(
+         float       * __restrict__ sconv_hist_kv,
+         KVCacheSlot                kv_slot,
+         int                        n_tokens,
+-        int                        pos_start) {
++        int                        pos_start,
++        int                        diagnostic_q4_mask) {
+     const int  h     = blockIdx.x; // 0..7
+     const bool is_v  = (blockIdx.y != 0);
+     const int  t_blk = blockIdx.z;
+@@ -1931,7 +1936,7 @@ static __global__ void sconv_kv_dual_prefill_kernel(
+         const int32_t pos = pos_start + t;
+         const int32_t idx = kv_slot.is_swa ? (pos % kv_slot.cap) : pos;
+
+-        store_kv_quantized(v, kv_slot, is_v, h, idx, lane);
++        store_kv_quantized(v, kv_slot, is_v, h, idx, lane, diagnostic_q4_mask);
+         if (!is_v && h == 0 && lane == 0) {
+             kv_slot.k_pos[idx] = pos;
+         }
+@@ -3994,7 +3999,8 @@ void launch_qkvr_prep_prefill(
+         bool          apply_tau,
+         int           n_tokens,
+         int           pos_start,
+-        hipStream_t   stream) {
++        hipStream_t   stream,
++        int           diagnostic_q4_mask) {
+     if (n_tokens <= 0) {
+         return;
+     }
+@@ -4005,7 +4011,7 @@ void launch_qkvr_prep_prefill(
+         dim3(N_HEAD_KV, 2, n_tchunks), dim3(32), 0, stream,
+         k_raw, k_stride, k_conv_w, k_dyn, k_dyn_stride,
+         v_raw, v_stride, v_conv_w, v_dyn, v_dyn_stride,
+-        sconv_hist_kv, kv_slot, n_tokens, pos_start);
++        sconv_hist_kv, kv_slot, n_tokens, pos_start, diagnostic_q4_mask);
+
+     // 2. Q prep + 4x-vectorized R prep & reltable
+     launch_q_r_prep_and_reltable(

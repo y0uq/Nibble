@@ -11,6 +11,9 @@ GPU, encodes images on the CPU, and uses sampled decoding with thinking enabled.
 - **Separate KV formats.** `--kv-type-global` and `--kv-type-swa` each accept
   `q8_0`, `q4_1`, or `q4_0` and use Nib's Hadamard rotation. Each flag takes
   precedence over `--kv-type`, which still sets both formats on its own.
+  `--kv-type-global q5_1` also supports rotated five-bit K and V with
+  `--slots 1 --sparse-pages 0` and direct decode. Q5_1 is experimental on this
+  branch. See the [fidelity report](results/q5_1/REPORT.md).
 - **CPU vision.** Build with `-DNIB_CPU_VISION=ON` and pass
   `--vision-backend cpu` with an Inkling projector GGUF. The PolyStrata encoder
   runs on the CPU and uploads the projected image embeddings. Tune it with

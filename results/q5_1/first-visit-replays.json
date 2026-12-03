@@ -1,0 +1,56 @@
+{
+  "native": {
+    "top": 149880,
+    "p_observed_token": 0.17545795043639795,
+    "kl_from_q8": 1.7292611446169677,
+    "bitwise_native_q5": true
+  },
+  "same-bytes": {
+    "top": 149880,
+    "p_observed_token": 0.17545795043639795,
+    "kl_from_q8": 1.7292611446169677,
+    "bitwise_native_q5": true
+  },
+  "q4-keys": {
+    "top": 149880,
+    "p_observed_token": 0.8496707607955254,
+    "kl_from_q8": 0.157901222566718,
+    "bitwise_native_q5": false
+  },
+  "q4-values": {
+    "top": 149880,
+    "p_observed_token": 0.2240087732948047,
+    "kl_from_q8": 1.4850522390279803,
+    "bitwise_native_q5": false
+  },
+  "q4-keys-and-values": {
+    "top": 149880,
+    "p_observed_token": 0.6412526377913379,
+    "kl_from_q8": 0.4349655795334961,
+    "bitwise_native_q5": false
+  },
+  "q4-earlier-keys": {
+    "top": 149880,
+    "p_observed_token": 0.849672114130139,
+    "kl_from_q8": 0.1579033966255562,
+    "bitwise_native_q5": false
+  },
+  "q4-last-key": {
+    "top": 149880,
+    "p_observed_token": 0.16817021915238436,
+    "kl_from_q8": 1.771473719237621,
+    "bitwise_native_q5": false
+  },
+  "trace-midpoint": {
+    "top": 198,
+    "p_observed_token": 0.16588987166068106,
+    "kl_from_q8": 1.785930823442134,
+    "bitwise_native_q5": false
+  },
+  "midpoint-keys": {
+    "top": 198,
+    "p_observed_token": 0.0590370875608837,
+    "kl_from_q8": 2.818744610181019,
+    "bitwise_native_q5": false
+  }
+}
