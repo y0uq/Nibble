@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #pragma once
 
 namespace inkling {
@@ -3139,7 +3141,9 @@ table.swap-table tbody tr:hover td { background: color-mix(in srgb, var(--muted)
 
     $("subModelName").textContent = h.model;
     const sel = $("modelSelect");
-    const optLabel = `${h.model}  (${Math.round(h.max_ctx / 1024)}k ${h.kv_type} sp${h.sparse_pages}${h.mtp ? " · MTP" : ""}${h.vision ? " · Vision" : ""})`;
+    const visionLabel = h.vision_backend === "cpu" ? "CPU vision"
+      : h.vision_backend === "gpu" ? "GPU vision" : "Vision";
+    const optLabel = `${h.model}  (${Math.round(h.max_ctx / 1024)}k ${h.kv_type} sp${h.sparse_pages}${h.mtp ? " · MTP" : ""}${h.vision ? " · " + visionLabel : ""})`;
     if (sel.options[0]) {
       sel.options[0].value = h.model;
       sel.options[0].textContent = optLabel;
@@ -3172,7 +3176,7 @@ table.swap-table tbody tr:hover td { background: color-mix(in srgb, var(--muted)
     const gpuLabel = h.gpu_name
       ? (h.gpu_arch && h.gpu_arch !== "unknown" ? `${h.gpu_name} (${h.gpu_arch})` : h.gpu_name)
       : "AMD Radeon GPU";
-    $("modelsEngineSummary").textContent = `${gpuLabel} · ${slotInfo} · ${h.kv_type} sparse-${h.sparse_pages} · ${h.mtp ? "DSpark MTP (" + Math.round(h.draft_ctx / 1024) + "k ring)" : "MTP off"} · ${h.vision ? "Vision" : "Text-only"}`;
+    $("modelsEngineSummary").textContent = `${gpuLabel} · ${slotInfo} · ${h.kv_type} sparse-${h.sparse_pages} · ${h.mtp ? "DSpark MTP (" + Math.round(h.draft_ctx / 1024) + "k ring)" : "MTP off"} · ${h.vision ? visionLabel : "Text-only"}`;
     const mtpVram = h.mtp_vram_gib || 0;
     $("modelRowSub").textContent = `${h.model} · VRAM ${h.vram_gib.toFixed(2)} GiB (LLM ${h.llm_vram_gib.toFixed(2)}, MTP ${mtpVram.toFixed(2)}, Vision ${h.vision_vram_gib.toFixed(2)} GiB)`;
 
@@ -3218,7 +3222,7 @@ table.swap-table tbody tr:hover td { background: color-mix(in srgb, var(--muted)
       : `${fmtNum(reqMaxCtx)} tokens`;
     $("setKv").textContent = `${h.kv_type} (sparse ${h.sparse_pages} pages)`;
     $("setMtp").textContent = h.mtp ? `enabled (ctx ${fmtNum(h.draft_ctx)}, thr ${h.spec_threshold.toFixed(2)})` : "disabled";
-    $("setVision").textContent = h.vision ? "enabled (mmproj Q8_0)" : "disabled";
+    $("setVision").textContent = h.vision ? visionLabel : "disabled";
     $("setVram").textContent = `${h.vram_gib.toFixed(2)} GiB`;
     $("setUptime").textContent = fmtUptime(h.uptime_s || 0);
   }

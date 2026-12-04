@@ -1046,7 +1046,7 @@ struct PromptSegment {
     std::vector<int32_t> toks;   // text: pre-tokenized ids (HTTP thread)
     uint64_t hash1 = 0;          // image: 128-bit content hash of image_bytes
     uint64_t hash2 = 0;
-    int n_tokens = 0;            // image: ViT token count (set once encoded)
+    int n_tokens = 0;            // image: projected row count, 0 until known
 };
 
 // Two independent 64-bit mixes over the image bytes -> 128-bit content identity.
@@ -1872,6 +1872,7 @@ public:
                 << ",\"vram_gib\":" << vram
                 << ",\"llm_vram_gib\":" << llm_vram
                 << ",\"mtp_vram_gib\":" << mtp_vram
+                << ",\"vision_backend\":" << json_str(vision_ ? (vision_->uses_cpu() ? "cpu" : "gpu") : "off")
                 << ",\"vision_vram_gib\":" << vis_vram
                 << ",\"device_free_vram_gib\":" << dev_free_gib
                 << ",\"device_total_vram_gib\":" << dev_total_gib
@@ -3313,7 +3314,7 @@ private:
                     const bool first_encode = !job->cur_vis_loaded;
                     const uint64_t next_gen = ++vis_encode_gen_;
                     if (!vision_->encode_image_bytes(seg.image_bytes.data(), seg.image_bytes.size(), job->cur_vis) ||
-                        (!first_encode && job->cur_vis.n_tokens != job->segs[job->seg_idx].n_tokens) ||
+                        (seg.n_tokens > 0 && job->cur_vis.n_tokens != seg.n_tokens) ||
                         job->cur_vis.n_tokens <= (first_encode ? 0 : job->seg_offset)) {
                         job->cur_vis_loaded = false;
                         job->cur_vis_gen = 0;
@@ -3325,6 +3326,11 @@ private:
                     }
                     job->cur_vis_loaded = true;
                     job->cur_vis_gen = next_gen;
+                    if (vision_->uses_cpu()) {
+                        std::printf("[vision] slot %d: %d image tokens | preproc=%.2f ms | cpu_encode=%.2f ms | upload=%.2f ms\n",
+                                    c, job->cur_vis.n_tokens, job->cur_vis.preproc_ms,
+                                    job->cur_vis.cpu_ms, job->cur_vis.upload_ms);
+                    }
                     if (first_encode) {
                         job->segs[job->seg_idx].n_tokens = job->cur_vis.n_tokens;
                         job->seg_offset = 0;
@@ -3360,6 +3366,7 @@ private:
                 }
                 std::vector<float> logits;
                 const float * ptr = job->cur_vis.d_embeds + (size_t)job->seg_offset * N_EMBD;
+                const auto image_prefill_start = std::chrono::steady_clock::now();
                 if (!eng_.prefill_embeds_slot_chunk(c, ptr, chunk, is_last_overall,
                                                     is_last_overall ? &logits : nullptr)) {
                     job->cur_vis_loaded = false;
@@ -3369,6 +3376,11 @@ private:
                     reset_drafter_slot(c);
                     finish_job(job, "stop", true, 500, "Vision embed prefill failed");
                     return;
+                }
+                if (vision_->uses_cpu()) {
+                    const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - image_prefill_start).count();
+                    std::printf("[vision] slot %d: prefilled %d image tokens in %.2f ms\n", c, chunk, ms);
                 }
                 job->seg_offset += chunk;
                 if (seg_done) {
@@ -4381,17 +4393,25 @@ private:
         } else {
             // Text segments are already pre-tokenized on the HTTP thread (exact ids; shared by
             // the scheduler's prefix matcher and the multimodal prefill loop).
-            int est = 0;
-            for (const auto & sg : segs) {
-                if (sg.is_image) {
-                    est += 1024; // conservative per-image token estimate for initial span sizing
-                } else {
-                    est += (int)sg.toks.size();
+            int64_t est = 0;
+            for (auto & sg : segs) {
+                if (!sg.is_image) {
+                    est += sg.toks.size();
+                    continue;
                 }
+                if (vision_->uses_cpu()) {
+                    sg.n_tokens = vision_->count_cpu_image_tokens(sg.image_bytes.data(), sg.image_bytes.size());
+                    if (sg.n_tokens == 0) {
+                        send_http_response(fd, 400, "Bad Request", "application/json",
+                                           "{\"error\":{\"message\":\"Invalid image header, unsupported format, or CPU image limit exceeded\"}}");
+                        return;
+                    }
+                }
+                est += sg.n_tokens > 0 ? sg.n_tokens : 1024; // GPU image size is known after encode.
             }
             if (est + 16 >= req_max_ctx) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
-                                   context_overflow_error_json(req_max_ctx, est));
+                                   context_overflow_error_json(req_max_ctx, (int32_t)std::min<int64_t>(est, INT32_MAX)));
                 return;
             }
             job->est_prompt_toks = est;
@@ -5050,7 +5070,7 @@ int run_http_server(
                         "running this close to physical VRAM can silently spill buffers to PCIe GTT (severe decode slowdown) or OOM.\n"
                         "[nib]          Reduce -c or --slots, use --kv-type q4_1/q4_0, or pass --no-vision to regain headroom.\n",
                         (double)dev_free_b / (1024.0 * 1024.0));
-        } else if (vision != nullptr && dev_free_b < (size_t)1024 * 1024 * 1024) {
+        } else if (vision != nullptr && !vision->uses_cpu() && dev_free_b < (size_t)1024 * 1024 * 1024) {
             std::printf("[nib] NOTE: %.0f MiB free GPU VRAM with Vision enabled — each image transiently allocates its ViT workspace "
                         "(~%.0f MiB at 1080p, up to %.0f MiB at max resolution)%s.\n",
                         (double)dev_free_b / (1024.0 * 1024.0),
