@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #include "bpe_tokenizer.hpp"
 #include "dflash2_mtp.h"
 #include "engine.hpp"
@@ -127,6 +129,7 @@ static void print_usage(const char * argv0) {
         "  vision   -m <gguf> --mmproj <mmproj.gguf> --image <img.png> [--prompt <text>] [-c 262144] [-d 0] [-n 256] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--bench-vision 5] [--dump-embeds <path>] [--no-graph]\n"
         "  serve    -m <gguf> [--host 127.0.0.1] [--port 4444] [--model-name inkling-2-mini] [--slots 4] [-c 262848] [--strict-slot-ctx] [--max-slot-ctx N] [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4]\n"
         "           [--default-temp 1.0] [--default-top-p 1.0] [--default-top-k 0] [--default-min-p 0.0] [--mtp models/mtp.safetensors] [--spec-threshold 0.8] [--draft-ctx 8192] [--mmproj <mmproj.gguf> | --no-vision] [--no-graph]\n"
+        "           [--embedded-chat-template]  Use the GGUF chat template for chat requests\n"
         "  selftest -m <gguf> [--kv-type q8_0|q4_1|q4_0] [--sparse-pages 0|112|192|224] [--sparse-meta q8|q4] [--mtp models/mtp.safetensors] [--bench-mtp] [--cpu-embd] [--fp8-prefill]\n"
         "  --version  Print Nib version and target GPU architecture\n"
         "VRAM options (bench / gen / vision / serve):\n"
@@ -1668,6 +1671,7 @@ int main(int argc, char ** argv) {
     std::string serve_host = "127.0.0.1";
     int serve_port = 4444;
     std::string serve_model_name = "inkling-2-mini";
+    bool serve_embedded_chat_template = false;
     bool no_vision = false;
     bool serve_strict_slot_ctx = false;
     int32_t serve_max_slot_ctx = 0;
@@ -1888,6 +1892,13 @@ int main(int argc, char ** argv) {
         else if (a == "--host" && i + 1 < argc) serve_host = argv[++i];
         else if (a == "--port" && i + 1 < argc) serve_port = std::atoi(argv[++i]);
         else if (a == "--model-name" && i + 1 < argc) serve_model_name = argv[++i];
+        else if (a == "--embedded-chat-template") {
+            if (mode != "serve") {
+                std::fprintf(stderr, "--embedded-chat-template is only available in serve mode\n");
+                return 1;
+            }
+            serve_embedded_chat_template = true;
+        }
         else if (a == "--slots" && i + 1 < argc) {
             cfg.n_slots = std::atoi(argv[++i]);
             explicit_slots = true;
@@ -2469,6 +2480,7 @@ int main(int argc, char ** argv) {
         scfg.host = serve_host;
         scfg.port = serve_port;
         scfg.model_name = serve_model_name;
+        scfg.embedded_chat_template = serve_embedded_chat_template;
         scfg.spec_threshold = spec_threshold;
         scfg.spec_threshold_explicit = explicit_spec_threshold;
         scfg.mtp_enabled = (drafter_ptr != nullptr);

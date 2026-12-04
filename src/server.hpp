@@ -1,3 +1,5 @@
+// Modified by the Nibble project.
+
 #pragma once
 
 #include "bpe_tokenizer.hpp"
@@ -17,6 +19,7 @@ struct ServerConfig {
     bool        spec_threshold_explicit = false;
     bool        mtp_enabled = false;
     bool        vision_enabled = false;
+    bool        embedded_chat_template = false;
     std::string kv_type_name = "q8_0";
     int         sparse_pages = 0;
     int         n_slots = 4;

@@ -1,3 +1,5 @@
+# Modified by the Nibble project.
+
 cmake_minimum_required(VERSION 3.21)
 project(nib VERSION 0.5.1 LANGUAGES CXX)
 
@@ -177,6 +179,25 @@ endif()
 
 add_custom_target(nib_hip_objs DEPENDS ${NIB_HIP_OBJECTS})
 
+set(NIB_JINJA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja")
+add_library(nib_chat_template STATIC
+    src/chat_template.cpp
+    ${NIB_JINJA_DIR}/common/jinja/lexer.cpp
+    ${NIB_JINJA_DIR}/common/jinja/parser.cpp
+    ${NIB_JINJA_DIR}/common/jinja/runtime.cpp
+    ${NIB_JINJA_DIR}/common/jinja/string.cpp
+    ${NIB_JINJA_DIR}/common/jinja/value.cpp
+    ${NIB_JINJA_DIR}/common/json.cpp
+    ${NIB_JINJA_DIR}/common/unicode.cpp
+    ${NIB_JINJA_DIR}/src/unicode.cpp
+    ${NIB_JINJA_DIR}/src/unicode-data.cpp
+)
+target_include_directories(nib_chat_template PRIVATE
+    include "${ROCM_PATH}/include"
+    "${NIB_JINJA_DIR}/common" "${NIB_JINJA_DIR}/src" "${NIB_JINJA_DIR}/vendor"
+)
+target_compile_definitions(nib_chat_template PRIVATE __HIP_PLATFORM_AMD__)
+
 add_executable(nib
     src/gguf_loader.cpp
     src/prism_cpu_moe.cpp
@@ -208,7 +229,7 @@ find_package(OpenMP)
 target_compile_options(nib PRIVATE -O3 -march=native -Wall -Wextra -Wno-unused-parameter)
 
 target_link_directories(nib PRIVATE "${ROCM_PATH}/lib")
-target_link_libraries(nib PRIVATE amdhip64 pthread dl)
+target_link_libraries(nib PRIVATE nib_chat_template amdhip64 pthread dl)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(nib PRIVATE OpenMP::OpenMP_CXX)
 endif()

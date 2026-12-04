@@ -1,4 +1,7 @@
+// Modified by the Nibble project.
+
 #include "server.hpp"
+#include "chat_template.hpp"
 #include "server_ui.hpp"
 #include "nib_logo.hpp"
 #include "kernels_mtp_verify.h"
@@ -35,6 +38,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -321,7 +325,7 @@ static std::string json_serialize(const JsonVal & v) {
 // ============================================================================
 // Base64 Decoder (for data:image/...;base64,... URLs)
 // ============================================================================
-static std::vector<uint8_t> decode_base64(const std::string & input) {
+static std::vector<uint8_t> decode_base64(std::string_view input) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -342,7 +346,8 @@ static std::vector<uint8_t> decode_base64(const std::string & input) {
     };
     std::vector<uint8_t> out;
     out.reserve(input.size() * 3 / 4);
-    int val = 0, valb = -8;
+    uint32_t val = 0;
+    int valb = -8;
     for (unsigned char c : input) {
         if (c == '=') break;
         int d = T[c];
@@ -1057,6 +1062,26 @@ static void image_content_hash(const std::vector<uint8_t> & b, uint64_t & h1, ui
     h2 = x * 0xc4ceb9fe1a85ec53ULL;
 }
 
+static bool decode_chat_image(const std::string & url, PromptSegment & image, std::string & err) {
+    constexpr std::string_view prefix = "data:image/";
+    constexpr std::string_view suffix = ";base64";
+    const std::string_view uri = url;
+    const size_t comma = uri.find(',');
+    if (comma == std::string_view::npos || comma <= prefix.size() + suffix.size() ||
+        uri.substr(0, prefix.size()) != prefix || uri.substr(comma - suffix.size(), suffix.size()) != suffix) {
+        err = "image_url must be a base64 data URI (data:image/...;base64,...)";
+        return false;
+    }
+    image.image_bytes = decode_base64(uri.substr(comma + 1));
+    if (image.image_bytes.empty()) {
+        err = "Invalid base64 image payload";
+        return false;
+    }
+    image.is_image = true;
+    image_content_hash(image.image_bytes, image.hash1, image.hash2);
+    return true;
+}
+
 static std::string format_effort_str(const JsonVal * v) {
     double num = 0.9; // default: high (matches official Inkling 2 Mini template)
     if (v != nullptr) {
@@ -1082,18 +1107,7 @@ static std::string format_effort_str(const JsonVal * v) {
     return std::string(buf);
 }
 
-static bool build_inkling_chat_segments(
-        const JsonVal & req_json,
-        const BpeTokenizer & bpe,
-        std::vector<PromptSegment> & segs,
-        bool & has_images,
-        bool & primed_text,
-        std::string & err) {
-    const JsonVal * msgs = req_json.get("messages");
-    if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
-        err = "Missing or empty 'messages' array";
-        return false;
-    }
+static std::string chat_effort_str(const JsonVal & req_json) {
     const JsonVal * eff_val = req_json.get("reasoning_effort");
     bool enable_thinking_off = false;
     if (!eff_val) {
@@ -1110,7 +1124,22 @@ static bool build_inkling_chat_segments(
             }
         }
     }
-    const std::string effort_str = enable_thinking_off ? "0" : format_effort_str(eff_val);
+    return enable_thinking_off ? "0" : format_effort_str(eff_val);
+}
+
+static bool build_inkling_chat_segments(
+        const JsonVal & req_json,
+        const BpeTokenizer & bpe,
+        std::vector<PromptSegment> & segs,
+        bool & has_images,
+        bool & primed_text,
+        std::string & err) {
+    const JsonVal * msgs = req_json.get("messages");
+    if (!msgs || !msgs->is_arr() || msgs->arr.empty()) {
+        err = "Missing or empty 'messages' array";
+        return false;
+    }
+    const std::string effort_str = chat_effort_str(req_json);
 
     auto ensure_text_seg = [&]() -> std::vector<int32_t> & {
         if (segs.empty() || segs.back().is_image) {
@@ -1270,22 +1299,10 @@ static bool build_inkling_chat_segments(
                     if (iu && iu->is_obj()) url = iu->get_str("url");
                     else if (iu && iu->is_str()) url = iu->str;
                     else url = part.get_str("url");
-                    size_t comma = url.find("base64,");
-                    if (comma == std::string::npos) {
-                        err = "image_url must be a base64 data URI (data:image/...;base64,...)";
-                        return false;
-                    }
-                    std::vector<uint8_t> bytes = decode_base64(url.substr(comma + 7));
-                    if (bytes.empty()) {
-                        err = "Invalid base64 image payload";
-                        return false;
-                    }
+                    PromptSegment img;
+                    if (!decode_chat_image(url, img, err)) return false;
                     emit_role_header();
                     push_special("<|content_image|>");
-                    PromptSegment img;
-                    img.is_image = true;
-                    image_content_hash(bytes, img.hash1, img.hash2);
-                    img.image_bytes = std::move(bytes);
                     segs.push_back(std::move(img));
                     push_special("<|end_message|>");
                     has_images = true;
@@ -1340,6 +1357,34 @@ static bool build_inkling_chat_segments(
     return true;
 }
 
+static bool build_embedded_chat_segments(
+        const EmbeddedChatTemplate & chat_template,
+        const std::string & body,
+        const JsonVal & request,
+        const BpeTokenizer & bpe,
+        const TokenizerData & tok,
+        std::vector<PromptSegment> & segs,
+        bool & has_images,
+        std::string & err) {
+    try {
+        auto prompt = chat_template.render(body, std::stod(chat_effort_str(request)), bpe, tok);
+        for (size_t i = 0; i < prompt.text_chunks.size(); ++i) {
+            PromptSegment text;
+            text.toks = std::move(prompt.text_chunks[i]);
+            segs.push_back(std::move(text));
+            if (i < prompt.image_urls.size()) {
+                PromptSegment image;
+                if (!decode_chat_image(prompt.image_urls[i], image, err)) return false;
+                segs.push_back(std::move(image));
+            }
+        }
+        has_images = !prompt.image_urls.empty();
+        return true;
+    } catch (const std::exception & e) {
+        err = std::string("Embedded chat template render failed: ") + e.what();
+        return false;
+    }
+}
 
 // ============================================================================
 // Server State & Generation Engine
@@ -1497,8 +1542,10 @@ class InklingServer {
 public:
     InklingServer(InklingEngine & eng, const BpeTokenizer & bpe,
                   SpecDrafter * drafter, VisionEncoder * vision,
-                  const ServerConfig & cfg)
+                  const ServerConfig & cfg,
+                  std::unique_ptr<EmbeddedChatTemplate> chat_template)
         : eng_(eng), bpe_(bpe), drafter_(drafter), vision_(vision), cfg_(cfg),
+          chat_template_(std::move(chat_template)),
           start_time_(std::chrono::steady_clock::now()) {
         for (int c = 0; c < MAX_CONCURRENT_SLOTS; ++c) {
             seg_owner_[c] = -1;
@@ -1805,6 +1852,7 @@ public:
             oss << "]"
                 << ",\"cur_pos\":" << pos
                 << ",\"kv_type\":" << json_str(cfg_.kv_type_name)
+                << ",\"chat_renderer\":" << json_str(chat_template_ ? "embedded" : "native")
                 << ",\"sparse_pages\":" << cfg_.sparse_pages
                 << ",\"mtp\":" << (drafter_ ? "true" : "false")
                 << ",\"mtp_kind\":" << json_str(drafter_ ? drafter_->kind_name() : "none")
@@ -4271,7 +4319,10 @@ private:
         bool primed_text = false;
         std::string err;
         if (is_chat) {
-            if (!build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, err)) {
+            const bool rendered = chat_template_
+                ? build_embedded_chat_segments(*chat_template_, req.body, j, bpe_, eng_.tokenizer(), segs, has_images, err)
+                : build_inkling_chat_segments(j, bpe_, segs, has_images, primed_text, err);
+            if (!rendered) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":" + json_str(err) + "}}");
                 return;
@@ -4836,6 +4887,7 @@ private:
     SpecDrafter * drafter_;
     VisionEncoder * vision_;
     ServerConfig cfg_;
+    std::unique_ptr<EmbeddedChatTemplate> chat_template_;
 
     int32_t id_model_            = -1;
     int32_t id_thinking_         = -1;
@@ -4922,7 +4974,17 @@ int run_http_server(
     }
     g_stop_server.store(false);
 
-    InklingServer srv(eng, bpe, drafter, vision, cfg);
+    std::unique_ptr<EmbeddedChatTemplate> chat_template;
+    if (cfg.embedded_chat_template) {
+        try {
+            chat_template = std::make_unique<EmbeddedChatTemplate>(eng.tokenizer().chat_template);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "[serve] Embedded chat template compile failed: %s\n", e.what());
+            return 1;
+        }
+        std::printf("[serve] Using the embedded GGUF chat template\n");
+    }
+    InklingServer srv(eng, bpe, drafter, vision, cfg, std::move(chat_template));
     std::printf("[serve] warming up HIP graphs & multi-slot batch kernels...\n");
     std::fflush(stdout);
     srv.warmup();
